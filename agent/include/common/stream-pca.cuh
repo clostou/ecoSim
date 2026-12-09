@@ -11,23 +11,37 @@
 namespace stream_pca {
 namespace detail {
 struct Control {
-  unsigned long long seen, version;
-  int error, prefix, online, crossing;
+  unsigned long long seen, version, updates;
+  int error, prefix, online, crossing, publishing;
   double trace, eta, drift, next_trace, next_eta, next_drift;
 };
 } // namespace detail
-/** @brief Non-owning instance. Keep dimensions and workspace fixed after
- * initialize(). Serialize operations on this workspace (use events across
- * streams). Accessors dereference device memory: use on device, or synchronized
- * managed memory on host. Bases have shape [d,k] row-major. Copying State does
- * not clone the instance.
- */
-struct State {
-  int d = 0, k = 0, capacity = 0,
-      burn = 512; ///< Feature, subspace, maximum batch and burn-in sizes.
-  double forgetting = 1e-5, gamma = .999, step = .02, cap = .1, epsilon = 1e-24,
-         alpha = 1; ///< Per-row mean forgetting, trace retention, step, cap,
-                    ///< floor and display mixing.
+/** @brief Compile-time PCA shape and policy. Derive a configuration to override
+ * scalar constants; PublishEvery == 0 disables periodic publication. */
+template<int D, int K, int TrainRows, int ProjectRows, int BurnRows = 512,
+         int PublishEvery = 16>
+struct Config {
+  static constexpr int d = D, k = K, train_rows = TrainRows,
+                       project_rows = ProjectRows, burn = BurnRows,
+                       publish_every = PublishEvery;
+  static constexpr double forgetting = 1e-5, gamma = .999, step = .02,
+                          cap = .1, epsilon = 1e-24, alpha = 1;
+};
+/** @brief Non-owning device workspace descriptor. Copying does not clone the
+ * instance. Serialize operations on each workspace (events across streams).
+ * Inspect accessors on device, or after synchronization on managed memory.
+ * Bases have shape [d,k], row-major. */
+template<class C> struct State : C {
+  static_assert(C::d > 0 && C::k > 0 && C::k <= C::d && C::burn > 0 &&
+                C::train_rows > 0 && C::project_rows > 0 && C::publish_every >= 0,
+                "invalid PCA shape or publish cadence");
+  static_assert(C::forgetting >= 0 && C::forgetting <= 1 && C::gamma >= 0 &&
+                C::gamma <= 1 && C::alpha >= 0 && C::alpha <= 1 &&
+                C::step > 0 && C::step <= DBL_MAX && C::cap > 0 &&
+                C::cap <= DBL_MAX && C::epsilon > 0 && C::epsilon <= DBL_MAX,
+                "invalid PCA hyperparameter");
+  static constexpr int capacity = C::train_rows > C::project_rows ?
+                                  C::train_rows : C::project_rows;
   void *workspace = nullptr;
   size_t bytes = 0; ///< Caller-owned cudaMalloc-aligned storage and size.
   __host__ __device__ const detail::Control *control() const {
@@ -35,7 +49,9 @@ struct State {
   }
   __host__ __device__ int status() const {
     return control()->error;
-  } ///< Last operation: 0 OK, 1 nonfinite, 2 solver failure, 3 not ready.
+  } ///< Last operation: 0 OK, 1 nonfinite, 2 solver failure, 3 not ready,
+      ///< 4 warm_start on nonempty state, 5 automatic publish failed (training committed).
+  __host__ __device__ auto updates() const { return control()->updates; }
   __host__ __device__ auto samples() const { return control()->seen; }
   __host__ __device__ auto version() const { return control()->version; }
   __host__ __device__ const float *display_basis() const {
@@ -64,7 +80,7 @@ struct Mem {
   __host__ __device__ float *floats(double *base, size_t n) {
     return reinterpret_cast<float *>(take(base, (n + 1) / 2));
   }
-  __host__ __device__ explicit Mem(State s) : h((Control *)s.workspace) {
+  template<class C> __host__ __device__ explicit Mem(State<C> s) : h((Control *)s.workspace) {
     double *p = h ? (double *)(h + 1) : nullptr;
     size_t d = s.d, k = s.k, b = s.burn, n = s.capacity, m = k > b ? k : b;
     display = floats(p, d * k);
@@ -86,42 +102,39 @@ struct Mem {
     angles = take(p, k);
   }
 };
-inline bool shape(State s) {
-  return s.d > 0 && s.k > 0 && s.k <= s.d && s.capacity > 0 && s.burn >= 2;
-}
+
 } // namespace detail
 /** @brief Device address of k principal-angle cosines from the last publish
  * (ones at version 1). */
-__host__ __device__ inline const double *principal_cosines(State s) {
+template<class C>
+__host__ __device__ inline const double *principal_cosines(State<C> s) {
   return detail::Mem(s).angles;
 }
 /** @brief Required allocation size, or zero on invalid shape/overflow. */
-inline size_t workspace_bytes(State s) {
-  if (!detail::shape(s))
-    return 0;
+template<class C>
+inline size_t workspace_bytes(State<C> s) {
   s.workspace = nullptr;
   detail::Mem m(s);
   return m.valid ? sizeof(detail::Control) + m.count * sizeof(double) : 0;
 }
 namespace detail {
-inline bool valid(State s) {
+template<class C>
+inline bool valid(State<C> s) {
   auto n = workspace_bytes(s);
   return n && s.workspace && !(uintptr_t(s.workspace) % alignof(Control)) &&
-         s.bytes >= n && s.forgetting >= 0 && s.forgetting <= 1 &&
-         s.gamma >= 0 && s.gamma <= 1 && s.alpha >= 0 && s.alpha <= 1 &&
-         s.step > 0 && s.step <= DBL_MAX && s.cap > 0 && s.cap <= DBL_MAX &&
-         s.epsilon > 0 && s.epsilon <= DBL_MAX;
+         s.bytes >= n;
 }
 inline int grid(size_t n) {
   return int(n > 65535 * 128ull ? 65535 : (n + 127) / 128);
 }
-template <auto Fn, class... Args>
-static __global__ void map(State s, size_t count, Args... args) {
+template <auto Fn, size_t count, bool Publishing = false, class C, class... Args>
+static __global__ void map(State<C> s, Args... args) {
+  if constexpr (Publishing) if (!s.control()->publishing) return;
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
        i += size_t(gridDim.x) * blockDim.x)
     Fn(s, i, args...);
 }
-template <auto Fn> static __global__ void warm_map(State s, size_t count) {
+template <auto Fn, size_t count, class C> static __global__ void warm_map(State<C> s) {
   if (!s.control()->crossing || s.status())
     return;
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
@@ -130,7 +143,7 @@ template <auto Fn> static __global__ void warm_map(State s, size_t count) {
 }
 // Block-cooperative cyclic symmetric Jacobi. A pivot rotation updates distinct
 // rows/columns in parallel; eigenvectors are columns, sorted on exit.
-__device__ inline bool eig(double *a, double *v, int n) {
+template<int n> __device__ inline bool eig(double *a, double *v) {
   const int t = threadIdx.x;
   size_t N = n;
   __shared__ double cs, sn;
@@ -200,7 +213,7 @@ __device__ inline bool eig(double *a, double *v, int n) {
 }
 // Deterministic two-pass orthogonal completion of missing columns. Called by
 // one thread only on deficient initial/SVD factors, not in steady-state Oja.
-__device__ inline bool complete(double *w, int d, int k, int first) {
+template<int d, int k> __device__ inline bool complete(double *w, int first) {
   size_t K = k;
   int axis = 0;
   for (int c = first; c < k; ++c) {
@@ -235,22 +248,24 @@ __device__ inline bool complete(double *w, int d, int k, int first) {
 } // namespace detail
 /** @brief Reset counters asynchronously; the instance is not ready until burn
  * rows arrive. */
-inline cudaError_t initialize(State s, cudaStream_t stream = nullptr) {
+template<class C>
+inline cudaError_t initialize(State<C> s, cudaStream_t stream = nullptr) {
   if (!detail::valid(s))
     return cudaErrorInvalidValue;
   return cudaMemsetAsync(s.workspace, 0, sizeof(detail::Control), stream);
 }
 
 namespace detail {
-static __global__ void warm_solve(State s, Mem m) {
+template<class C>
+static __global__ void warm_solve(State<C> s, Mem m) {
   if (m.h->error || !m.h->crossing)
     return;
-  if (!eig(m.mat, m.vec, s.burn) && !threadIdx.x)
+  if (!eig<C::burn>(m.mat, m.vec) && !threadIdx.x)
     m.h->error = 2;
 }
 // Inverse square root of the symmetric positive definite candidate Gram.
-static __global__ void polar_solve(Mem m, int k, bool online) {
-  if (m.h->error || (online && !m.h->online))
+template<int k, bool online> static __global__ void polar_solve(Mem m) {
+  if (m.h->error || (online ? !m.h->online : !m.h->publishing))
     return;
   if (k == 1) {
     if (!threadIdx.x) {
@@ -276,7 +291,7 @@ static __global__ void polar_solve(Mem m, int k, bool online) {
     }
     return;
   }
-  bool ok = eig(m.mat, m.vec, k);
+  bool ok = eig<k>(m.mat, m.vec);
   size_t K = k;
   if (!ok || !(m.mat[K * K - 1] > m.mat[0] * sqrt(DBL_EPSILON)) ||
       !isfinite(m.mat[0])) {
@@ -303,9 +318,16 @@ __device__ inline int rank_of(const double *a, int n, int limit, int scale) {
 namespace train_stage {
 /** @brief Train stage: begin. Call once per logical element (see train for
  * extent and order). */
-__device__ inline void begin(State s, size_t i, int b) {
+template<class C, int b, bool Warm>
+__device__ inline void begin(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t B = s.burn;
+  m.h->publishing = 0;
+  if (Warm && m.h->seen) {
+    m.h->prefix = m.h->crossing = m.h->online = 0;
+    m.h->error = 4;
+    return;
+  }
   m.h->error = 0;
   m.h->prefix =
       m.h->seen >= B ? 0 : int(fmin(double(b), double(B - m.h->seen)));
@@ -315,9 +337,11 @@ __device__ inline void begin(State s, size_t i, int b) {
 
 /** @brief Train stage: collect. Call once per logical element (see train for
  * extent and order). */
-__device__ inline void collect(State s, size_t i, const float *x) {
+template<class C>
+__device__ inline void collect(State<C> s, size_t i, const float *x) {
   detail::Mem m(s);
   const size_t D = s.d;
+  if (!m.h->prefix && !m.h->online) return;
   double v = x[i];
   if (!isfinite(v)) {
     atomicExch(&m.h->error, 1);
@@ -329,7 +353,8 @@ __device__ inline void collect(State s, size_t i, const float *x) {
 
 /** @brief Train stage: burn mean. Call once per logical element (see train
  * for extent and order). */
-__device__ inline void burn_mean(State s, size_t i) {
+template<class C>
+__device__ inline void burn_mean(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d, B = s.burn;
   if (!m.h->crossing || m.h->error)
@@ -342,7 +367,8 @@ __device__ inline void burn_mean(State s, size_t i) {
 
 /** @brief Train stage: burn gram. Call once per logical element (see train
  * for extent and order). */
-__device__ inline void burn_gram(State s, size_t i) {
+template<class C>
+__device__ inline void burn_gram(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d, B = s.burn;
   if (!m.h->crossing || m.h->error)
@@ -358,9 +384,10 @@ __device__ inline void burn_gram(State s, size_t i) {
 
 /** @brief Train stage: burn lift. Call once per logical element (see train
  * for extent and order). */
-__device__ inline void burn_lift(State s, size_t i) {
+template<class C>
+__device__ inline void burn_lift(State<C> s, size_t i) {
   detail::Mem m(s);
-  const size_t D = s.d, K = s.k, B = s.burn;
+  constexpr size_t D = C::d, K = C::k, B = C::burn;
   if (!m.h->crossing || m.h->error)
     return;
   size_t f = i / K, c = i % K;
@@ -374,7 +401,8 @@ __device__ inline void burn_lift(State s, size_t i) {
 
 /** @brief Train stage: burn complete. Call once per logical element (see
  * train for extent and order). */
-__device__ inline void burn_complete(State s, size_t i) {
+template<class C>
+__device__ inline void burn_complete(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t B = s.burn;
   if (!m.h->crossing || m.h->error)
@@ -404,7 +432,7 @@ __device__ inline void burn_complete(State s, size_t i) {
       m.seed[f * K + r] = m.seed[f * K + c] / z;
     ++r;
   }
-  if (!detail::complete(m.seed, s.d, s.k, r))
+  if (!detail::complete<C::d,C::k>(m.seed, r))
     m.h->error = 2;
   double e = 0;
   for (size_t j = 0; j < B; ++j)
@@ -414,7 +442,8 @@ __device__ inline void burn_complete(State s, size_t i) {
 
 /** @brief Train stage: scores. Call once per logical element (see train for
  * extent and order). */
-__device__ inline void scores(State s, size_t i, const float *x) {
+template<class C>
+__device__ inline void scores(State<C> s, size_t i, const float *x) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error || i / K >= m.h->online)
@@ -437,7 +466,8 @@ __device__ inline void scores(State s, size_t i, const float *x) {
 
 /** @brief Train stage: step. Call once per logical element (see train for
  * extent and order). */
-__device__ inline void step(State s, size_t i) {
+template<class C>
+__device__ inline void step(State<C> s, size_t i) {
   detail::Mem m(s);
 
   if (m.h->error || !m.h->online)
@@ -457,7 +487,8 @@ __device__ inline void step(State s, size_t i) {
 
 /** @brief Train stage: gradient. Call once per logical element (see train
  * for extent and order). */
-__device__ inline void gradient(State s, size_t i, const float *x) {
+template<class C>
+__device__ inline void gradient(State<C> s, size_t i, const float *x) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error || !m.h->online)
@@ -478,7 +509,8 @@ __device__ inline void gradient(State s, size_t i, const float *x) {
 
 /** @brief Train stage: gram. Call once per logical element (see train for
  * extent and order). */
-__device__ inline void gram(State s, size_t i) {
+template<class C>
+__device__ inline void gram(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error || !m.h->online)
@@ -492,7 +524,8 @@ __device__ inline void gram(State s, size_t i) {
 
 /** @brief Train stage: retract. Call once per logical element (see train
  * for extent and order). */
-__device__ inline void retract(State s, size_t i) {
+template<class C>
+__device__ inline void retract(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error || !m.h->online)
@@ -505,7 +538,8 @@ __device__ inline void retract(State s, size_t i) {
 
 /** @brief Train stage: commit. Call once per logical element (see train for
  * extent and order). */
-__device__ inline void commit(State s, size_t i) {
+template<class C>
+__device__ inline void commit(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d;
   if (m.h->error)
@@ -526,7 +560,8 @@ __device__ inline void commit(State s, size_t i) {
 
 /** @brief Train stage: metadata. Call once per logical element (see train
  * for extent and order). */
-__device__ inline void metadata(State s, size_t i, int b) {
+template<class C, int b>
+__device__ inline void metadata(State<C> s, size_t i) {
   detail::Mem m(s);
 
   if (m.h->error)
@@ -538,118 +573,135 @@ __device__ inline void metadata(State s, size_t i, int b) {
   if (m.h->online)
     m.h->eta = m.h->next_eta;
   m.h->seen += b;
+  if (m.h->online) {
+    ++m.h->updates;
+    if constexpr (C::publish_every > 0)
+      m.h->publishing = (m.h->updates % C::publish_every == 0);
+  }
 }
 
 } // namespace train_stage
-/** @brief Enqueue a transactional training batch; inspect status after
- * completion.
- * @param s Initialized instance. @param x Borrowed row-major [b,d] device
- * input.
- * @param b Actual rows (zero is a no-op). @param stream Ordered CUDA stream.
- * @return CUDA submission error, not asynchronous numerical status.
- */
-inline cudaError_t train(State s, const float *x, int b,
-                         cudaStream_t stream = nullptr) {
-  if (!detail::valid(s) || b < 0 || b > s.capacity || (b && !x))
-    return cudaErrorInvalidValue;
+namespace detail {
+template<bool Automatic, class C>
+inline cudaError_t submit_publish(State<C> s, cudaStream_t stream);
+
+template<bool Warm, class C>
+inline cudaError_t submit_train(State<C> s, const float *x, cudaStream_t stream) {
+  constexpr int b = Warm ? C::burn : C::train_rows;
+  if (!detail::valid(s) || !x) return cudaErrorInvalidValue;
   detail::Mem m(s);
-  const size_t D = s.d, K = s.k, B = s.burn;
-  if (size_t n = 1) {
-    detail::map<train_stage::begin>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, b);
+  constexpr size_t D = C::d, K = C::k, B = C::burn;
+  if (constexpr size_t n = 1) {
+    detail::map<train_stage::begin<C, b, Warm>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (!b)
-    return cudaSuccess;
-  if (size_t n = size_t(b) * D) {
-    detail::map<train_stage::collect>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, x);
+  if (constexpr size_t n = size_t(b) * D) {
+    detail::map<train_stage::collect<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s, x);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
 
-  if (size_t n = D) {
-    detail::warm_map<train_stage::burn_mean>
+  if (constexpr size_t n = D) {
+    detail::warm_map<train_stage::burn_mean<C>, n>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s, n);
+            s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = B * B) {
-    detail::warm_map<train_stage::burn_gram>
+  if (constexpr size_t n = B * B) {
+    detail::warm_map<train_stage::burn_gram<C>, n>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s, n);
+            s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
   detail::warm_solve<<<1, 128, 0, stream>>>(s, m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (size_t n = D * K) {
-    detail::warm_map<train_stage::burn_lift>
+  if (constexpr size_t n = D * K) {
+    detail::warm_map<train_stage::burn_lift<C>, n>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s, n);
+            s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = 1) {
-    detail::warm_map<train_stage::burn_complete>
+  if (constexpr size_t n = 1) {
+    detail::warm_map<train_stage::burn_complete<C>, n>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s, n);
+            s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = size_t(b) * K) {
-    detail::map<train_stage::scores>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, x);
+  if (constexpr size_t n = size_t(b) * K) {
+    detail::map<train_stage::scores<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s, x);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = 1) {
-    detail::map<train_stage::step><<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = 1) {
+    detail::map<train_stage::step<C>, n><<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = D * K) {
-    detail::map<train_stage::gradient>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, x);
+  if (constexpr size_t n = D * K) {
+    detail::map<train_stage::gradient<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s, x);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = K * K) {
-    detail::map<train_stage::gram><<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = K * K) {
+    detail::map<train_stage::gram<C>, n><<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  detail::polar_solve<<<1, 128, 0, stream>>>(m, s.k, true);
+  detail::polar_solve<C::k, true><<<1, 128, 0, stream>>>(m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (size_t n = D * K) {
-    detail::map<train_stage::retract>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = D * K) {
+    detail::map<train_stage::retract<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = D * K) {
-    detail::map<train_stage::commit><<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = D * K) {
+    detail::map<train_stage::commit<C>, n><<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = 1) {
-    detail::map<train_stage::metadata>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, b);
+  if (constexpr size_t n = 1) {
+    detail::map<train_stage::metadata<C, b>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
+  if constexpr (!Warm && C::publish_every > 0)
+    return submit_publish<true>(s, stream);
   return cudaSuccess;
-} // namespace train_stage
+}
+} // namespace detail
+/** @brief Submit exactly C::train_rows rows [train_rows,d]. Training commits
+ * transactionally, then publishes every C::publish_every successful online
+ * updates. Status 5 means retry publish, not train. */
+template<class C>
+inline cudaError_t train(State<C> s, const float *x, cudaStream_t stream = nullptr) {
+  return detail::submit_train<false>(s, x, stream);
+}
+/** @brief Submit exactly C::burn rows to an initialized empty instance.
+ * On a nonempty instance sets status 4 without modifying the trajectory. */
+template<class C>
+inline cudaError_t warm_start(State<C> s, const float *x, cudaStream_t stream = nullptr) {
+  return detail::submit_train<true>(s, x, stream);
+}
 /** @brief Project one row on one display axis, callable independently from any
  * device thread.
  * @pre Ready snapshot; no concurrent publish; row contains d finite FP32
  * features, 0<=c<k.
  */
-__device__ inline double coordinate(State s, const float *row, int c) {
+template<class C>
+__device__ inline double coordinate(State<C> s, const float *row, int c) {
   detail::Mem m(s);
   double z = 0;
   for (size_t j = 0; j < size_t(s.d); ++j)
@@ -657,11 +709,11 @@ __device__ inline double coordinate(State s, const float *row, int c) {
   return z;
 }
 namespace detail {
-static __global__ void align_solve(Mem m, int k) {
-  if (m.h->error)
+template<int k> static __global__ void align_solve(Mem m) {
+  if (m.h->error || !m.h->publishing)
     return;
   size_t K = k;
-  if (!eig(m.mat, m.vec, k)) {
+  if (!eig<k>(m.mat, m.vec)) {
     if (!threadIdx.x)
       m.h->error = 2;
     return;
@@ -677,7 +729,7 @@ static __global__ void align_solve(Mem m, int k) {
     m.rot[i] = z / sqrt(m.mat[c * K + c]);
   }
   __syncthreads();
-  if (!threadIdx.x && !complete(m.rot, k, k, r))
+  if (!threadIdx.x && !complete<k,k>(m.rot, r))
     m.h->error = 2;
   __syncthreads();
   for (size_t i = threadIdx.x; i < K * K; i += blockDim.x) {
@@ -687,10 +739,10 @@ static __global__ void align_solve(Mem m, int k) {
     m.cross[i] = z;
   }
 }
-static __global__ void spectrum(Mem m, int k, double *out) {
+template<int k> static __global__ void spectrum(Mem m, double *out) {
   if (m.h->error)
     return;
-  if (!eig(m.mat, m.vec, k)) {
+  if (!eig<k>(m.mat, m.vec)) {
     if (!threadIdx.x)
       m.h->error = 2;
     return;
@@ -702,15 +754,18 @@ static __global__ void spectrum(Mem m, int k, double *out) {
 namespace publish_stage {
 /** @brief Publish stage: begin. Call once per logical element (see publish for
  * extent and order). */
-__device__ inline void begin(State s, size_t i) {
+template<class C>
+__device__ inline void begin(State<C> s, size_t i) {
   detail::Mem m(s);
 
+  m.h->publishing = 1;
   m.h->error = m.h->version ? 0 : 3;
 }
 
 /** @brief Publish stage: correlation. Call once per logical element (see
  * publish for extent and order). */
-__device__ inline void correlation(State s, size_t i) {
+template<class C>
+__device__ inline void correlation(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error)
@@ -723,7 +778,8 @@ __device__ inline void correlation(State s, size_t i) {
 
 /** @brief Publish stage: gram. Call once per logical element (see publish for
  * extent and order). */
-__device__ inline void gram(State s, size_t i) {
+template<class C>
+__device__ inline void gram(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -736,7 +792,8 @@ __device__ inline void gram(State s, size_t i) {
 
 /** @brief Publish stage: drift. Call once per logical element (see publish for
  * extent and order). */
-__device__ inline void drift(State s, size_t i) {
+template<class C>
+__device__ inline void drift(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -752,7 +809,8 @@ __device__ inline void drift(State s, size_t i) {
 
 /** @brief Publish stage: mix. Call once per logical element (see publish for
  * extent and order). */
-__device__ inline void mix(State s, size_t i) {
+template<class C>
+__device__ inline void mix(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -765,7 +823,8 @@ __device__ inline void mix(State s, size_t i) {
 
 /** @brief Publish stage: save angles. Call once per logical element (see
  * publish for extent and order). */
-__device__ inline void save_angles(State s, size_t i) {
+template<class C>
+__device__ inline void save_angles(State<C> s, size_t i) {
   detail::Mem m(s);
 
   if (!m.h->error)
@@ -774,7 +833,8 @@ __device__ inline void save_angles(State s, size_t i) {
 
 /** @brief Publish stage: polar gram. Call once per logical element (see publish
  * for extent and order). */
-__device__ inline void polar_gram(State s, size_t i) {
+template<class C>
+__device__ inline void polar_gram(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error)
@@ -787,7 +847,8 @@ __device__ inline void polar_gram(State s, size_t i) {
 
 /** @brief Publish stage: commit. Call once per logical element (see publish for
  * extent and order). */
-__device__ inline void commit(State s, size_t i) {
+template<class C>
+__device__ inline void commit(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error)
@@ -804,90 +865,101 @@ __device__ inline void commit(State s, size_t i) {
 
 /** @brief Publish stage: metadata. Call once per logical element (see publish
  * for extent and order). */
-__device__ inline void metadata(State s, size_t i) {
+template<class C, bool Automatic>
+__device__ inline void metadata(State<C> s, size_t i) {
   detail::Mem m(s);
 
   if (!m.h->error) {
     ++m.h->version;
     m.h->drift = m.h->next_drift;
+  } else if constexpr (Automatic) {
+    m.h->error = 5;
   }
 }
 
 } // namespace publish_stage
-/** @brief Align the learned subspace, smooth it and commit a new display
- * version. The recorded drift compares unsmoothed learning and previous display
- * projectors.
- */
-inline cudaError_t publish(State s, cudaStream_t stream = nullptr) {
+namespace detail {
+template<bool Automatic, class C>
+inline cudaError_t submit_publish(State<C> s, cudaStream_t stream) {
   if (!detail::valid(s))
     return cudaErrorInvalidValue;
   detail::Mem m(s);
-  size_t D = s.d, K = s.k;
-  if (size_t n = 1) {
-    detail::map<publish_stage::begin>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  constexpr size_t D = C::d, K = C::k;
+  if constexpr (!Automatic) {
+    constexpr size_t n = 1;
+    detail::map<publish_stage::begin<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = K * K) {
-    detail::map<publish_stage::correlation>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = K * K) {
+    detail::map<publish_stage::correlation<C>, n, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = K * K) {
-    detail::map<publish_stage::gram><<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = K * K) {
+    detail::map<publish_stage::gram<C>, n, true><<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  detail::align_solve<<<1, 128, 0, stream>>>(m, s.k);
+  detail::align_solve<C::k><<<1, 128, 0, stream>>>(m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (size_t n = 1) {
-    detail::map<publish_stage::drift>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = 1) {
+    detail::map<publish_stage::drift<C>, n, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = D * K) {
-    detail::map<publish_stage::mix><<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = D * K) {
+    detail::map<publish_stage::mix<C>, n, true><<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = K) {
-    detail::map<publish_stage::save_angles>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = K) {
+    detail::map<publish_stage::save_angles<C>, n, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = K * K) {
-    detail::map<publish_stage::polar_gram>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = K * K) {
+    detail::map<publish_stage::polar_gram<C>, n, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  detail::polar_solve<<<1, 128, 0, stream>>>(m, s.k, false);
+  detail::polar_solve<C::k, false><<<1, 128, 0, stream>>>(m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (size_t n = D * K) {
-    detail::map<publish_stage::commit>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = D * K) {
+    detail::map<publish_stage::commit<C>, n, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = 1) {
-    detail::map<publish_stage::metadata>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n);
+  if (constexpr size_t n = 1) {
+    detail::map<publish_stage::metadata<C, Automatic>, n, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
   return cudaSuccess;
 }
+} // namespace detail
+/** @brief Align and publish the learned basis without changing the cadence. */
+template<class C>
+inline cudaError_t publish(State<C> s, cudaStream_t stream = nullptr) {
+  return detail::submit_publish<false>(s, stream);
+}
 namespace project_stage {
 // 16x16 output tile: reuse each feature tile across samples and axes. All
 // threads participate, including the final partial batch/axis tiles.
-static __global__ void tiled_coordinates(State s, const float *x, int rows,
-                                         float *coords, size_t tiles) {
+template<class C>
+static __global__ void tiled_coordinates(State<C> s, const float *x,
+                                         float *coords) {
+  constexpr int rows = C::project_rows;
+  constexpr size_t tiles = ((size_t(rows)+15)/16)*((size_t(C::k)+15)/16);
   detail::Mem m(s);
   if (m.h->error)
     return;
@@ -918,15 +990,17 @@ static __global__ void tiled_coordinates(State s, const float *x, int rows,
 }
 /** @brief Project stage: begin. Call once per logical element (see project for
  * extent and order). */
-__device__ inline void begin(State s, size_t i, int b) {
+template<class C>
+__device__ inline void begin(State<C> s, size_t i) {
   detail::Mem m(s);
 
-  m.h->error = (b && !m.h->version) ? 3 : 0;
+  m.h->error = (!m.h->version) ? 3 : 0;
 }
 
 /** @brief Project stage: coordinates. Call once per logical element (see
  * project for extent and order). */
-__device__ inline void coordinates(State s, size_t i, const float *x,
+template<class C>
+__device__ inline void coordinates(State<C> s, size_t i, const float *x,
                                    float *coords) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
@@ -939,7 +1013,8 @@ __device__ inline void coordinates(State s, size_t i, const float *x,
 
 /** @brief Project stage: norms. Call once per logical element (see project for
  * extent and order). */
-__device__ inline void norms(State s, size_t i, const float *x, float *norms) {
+template<class C>
+__device__ inline void norms(State<C> s, size_t i, const float *x, float *norms) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
   if (m.h->error)
@@ -958,7 +1033,9 @@ __device__ inline void norms(State s, size_t i, const float *x, float *norms) {
 
 /** @brief Project stage: ratio. Call once per logical element (see project for
  * extent and order). */
-__device__ inline void ratio(State s, size_t i, int b, double *ratio) {
+template<class C>
+__device__ inline void ratio(State<C> s, size_t i, double *ratio) {
+  constexpr int b = C::project_rows;
   detail::Mem m(s);
   if (m.h->error)
     return;
@@ -972,7 +1049,8 @@ __device__ inline void ratio(State s, size_t i, int b, double *ratio) {
 
 /** @brief Project stage: residual. Call once per logical element (see project
  * for extent and order). */
-__device__ inline void residual(State s, size_t i, const float *x,
+template<class C>
+__device__ inline void residual(State<C> s, size_t i, const float *x,
                                 float *residual) {
   detail::Mem m(s);
   const size_t D = s.d, K = s.k;
@@ -986,7 +1064,9 @@ __device__ inline void residual(State s, size_t i, const float *x,
 
 /** @brief Project stage: mean. Call once per logical element (see project for
  * extent and order). */
-__device__ inline void mean(State s, size_t i, int b) {
+template<class C>
+__device__ inline void mean(State<C> s, size_t i) {
+  constexpr int b = C::project_rows;
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -999,7 +1079,9 @@ __device__ inline void mean(State s, size_t i, int b) {
 
 /** @brief Project stage: covariance. Call once per logical element (see project
  * for extent and order). */
-__device__ inline void covariance(State s, size_t i, int b) {
+template<class C>
+__device__ inline void covariance(State<C> s, size_t i) {
+  constexpr int b = C::project_rows;
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -1018,64 +1100,65 @@ __device__ inline void covariance(State s, size_t i, int b) {
  * the projected batch population covariance. Pointers must be disjoint and
  * remain valid until completion.
  */
-inline cudaError_t project(State s, const float *x, int b, float *coords,
+template<class C>
+inline cudaError_t project(State<C> s, const float *x, float *coords,
                            float *norms, double *ratio,
                            float *residual = nullptr,
                            double *eigenvalues = nullptr,
                            cudaStream_t stream = nullptr) {
-  if (!detail::valid(s) || b < 0 || b > s.capacity || !ratio ||
-      (b && (!x || !coords || !norms)))
+  constexpr int b = C::project_rows;
+  if (!detail::valid(s) || !ratio || !x || !coords || !norms)
     return cudaErrorInvalidValue;
   detail::Mem m(s);
-  size_t D = s.d, K = s.k;
-  if (size_t n = 1) {
-    detail::map<project_stage::begin>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, b);
+  constexpr size_t D = C::d, K = C::k;
+  if (constexpr size_t n = 1) {
+    detail::map<project_stage::begin<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = size_t(b) * K) {
+  if (constexpr size_t n = size_t(b) * K) {
     const size_t tiles = ((size_t(b) + 15) / 16) * ((K + 15) / 16);
     project_stage::tiled_coordinates<<<int(tiles > 65535 ? 65535 : tiles),
                                        dim3(16, 16), 0, stream>>>(
-        s, x, b, coords, tiles);
+        s, x, coords);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = b) {
-    detail::map<project_stage::norms>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, x, norms);
+  if (constexpr size_t n = b) {
+    detail::map<project_stage::norms<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s, x, norms);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (size_t n = 1) {
-    detail::map<project_stage::ratio>
-        <<<detail::grid(n), 128, 0, stream>>>(s, n, b, ratio);
+  if (constexpr size_t n = 1) {
+    detail::map<project_stage::ratio<C>, n>
+        <<<detail::grid(n), 128, 0, stream>>>(s, ratio);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
   if (residual) {
-    if (size_t n = size_t(b) * D) {
-      detail::map<project_stage::residual>
-          <<<detail::grid(n), 128, 0, stream>>>(s, n, x, residual);
+    if (constexpr size_t n = size_t(b) * D) {
+      detail::map<project_stage::residual<C>, n>
+          <<<detail::grid(n), 128, 0, stream>>>(s, x, residual);
       if (auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     }
   }
   if (eigenvalues) {
-    if (size_t n = K) {
-      detail::map<project_stage::mean>
-          <<<detail::grid(n), 128, 0, stream>>>(s, n, b);
+    if (constexpr size_t n = K) {
+      detail::map<project_stage::mean<C>, n>
+          <<<detail::grid(n), 128, 0, stream>>>(s);
       if (auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     }
-    if (size_t n = K * K) {
-      detail::map<project_stage::covariance>
-          <<<detail::grid(n), 128, 0, stream>>>(s, n, b);
+    if (constexpr size_t n = K * K) {
+      detail::map<project_stage::covariance<C>, n>
+          <<<detail::grid(n), 128, 0, stream>>>(s);
       if (auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     }
-    detail::spectrum<<<1, 128, 0, stream>>>(m, s.k, eigenvalues);
+    detail::spectrum<C::k><<<1, 128, 0, stream>>>(m, eigenvalues);
     return cudaGetLastError();
   }
   return cudaSuccess;
