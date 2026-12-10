@@ -14,7 +14,9 @@
 #define CUDA(x) REQUIRE((x) == cudaSuccess)
 using namespace stream_pca;
 static void crossing_burn_in() {
-  State<Config<2, 1, 3, 3, 5>> s{};
+  State<Config<7, 1, 3, 3, 71>> s{};
+  s.d = 2;
+  s.burn = 5;
   s.bytes = workspace_bytes(s);
   REQUIRE(s.bytes > 0);
   CUDA(cudaMallocManaged(&s.workspace, s.bytes));
@@ -33,21 +35,31 @@ static void crossing_burn_in() {
   x[2] = 2;
   x[3] = 0;
   x[4] = x[5] = 0;
-  CUDA(train(s, x));
+  bad = s;
+  ++bad.d;
+  REQUIRE(train(bad, x, 2) == cudaErrorInvalidValue);
+  bad = s;
+  --bad.burn;
+  REQUIRE(publish(bad) == cudaErrorInvalidValue);
+  REQUIRE(train(s, nullptr, 0) == cudaSuccess);
+  REQUIRE(train(s, x, -1) == cudaErrorInvalidValue);
+  REQUIRE(train(s, x, 4) == cudaErrorInvalidValue);
+  REQUIRE(warm_start(s, x, 4) == cudaErrorInvalidValue);
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.version() == 0 && s.samples() == 3 && s.updates() == 0);
-  CUDA(warm_start(s, x)); // Partial collection is not an empty state.
+  CUDA(warm_start(s, x, s.burn)); // Partial collection is not an empty state.
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 4 && s.samples() == 3 && s.updates() == 0);
   x[0] = -1;
   x[2] = 1;
   x[4] = std::numeric_limits<float>::quiet_NaN();
   x[5] = 1;
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() != 0 && s.version() == 0 && s.samples() == 3);
   x[4] = 1;
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 1 && s.samples() == 6);
   REQUIRE(std::fabs(s.display_basis()[0]) > 0.99999 &&
@@ -63,10 +75,24 @@ static void crossing_burn_in() {
   CUDA(cudaMallocManaged(&u, 16));
   CUDA(cudaMallocManaged(&r, 16));
   CUDA(cudaMallocManaged(&res, 32));
-  CUDA(project(s, x, u, r, ratio, res, eig));
+  CUDA(project(s, x, s.max_project_rows, u, r, ratio, res, eig));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(std::fabs(*ratio - .75) < 1e-7 && std::fabs(*eig - 8. / 9) < 1e-7 &&
           std::fabs(r[2] - 1) < 1e-6 && std::fabs(res[5] - 1) < 1e-6);
+  REQUIRE(s.control()->last_proj_energy == 3 &&
+          s.control()->last_total_energy == 4);
+  x[4] = std::numeric_limits<float>::infinity();
+  u[0] = r[0] = res[0] = *eig = *ratio = -123;
+  CUDA(project(s, x, 3, u, r, ratio, res, eig));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.status() == 1 && s.control()->last_proj_energy == 3);
+  REQUIRE(u[0] == -123 && r[0] == -123 && res[0] == -123 && *ratio == -123 &&
+          *eig == -123);
+  CUDA(project(s, nullptr, 0, nullptr, nullptr, ratio, nullptr, eig));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.status() == 0 && *ratio == 0 && *eig == 0 &&
+          s.control()->last_total_energy == 0);
+  x[4] = 1;
   CUDA(publish(s));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.version() == 2 && s.status() == 0 && s.control()->drift > 0);
@@ -89,12 +115,12 @@ template <int k> static void deficient_full_rank() {
   for (int i = 0; i < 5 * k; ++i)
     x[i] = 0;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 1);
   for (int i = 0; i < 5 * k; ++i)
     x[i] = float(std::sin(i * .17) + int(i % k == 0) * 8);
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(publish(s));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 2);
@@ -108,8 +134,9 @@ template <int k> static void deficient_full_rank() {
     }
   double *rho;
   CUDA(cudaMallocManaged(&rho, 8));
-  REQUIRE(project(s, nullptr, nullptr, nullptr, rho) == cudaErrorInvalidValue);
-  REQUIRE(train(s, nullptr) == cudaErrorInvalidValue);
+  REQUIRE(project(s, nullptr, 1, nullptr, nullptr, rho) ==
+          cudaErrorInvalidValue);
+  REQUIRE(train(s, nullptr, 1) == cudaErrorInvalidValue);
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.samples() == 9);
   CUDA(cudaFree(rho));
@@ -126,18 +153,18 @@ static void small_resolved_axis() {
   for (int j = 0; j < 12; ++j)
     x[j] = v[j];
   CUDA(initialize(s));
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   auto w = s.display_basis();
   REQUIRE(std::fabs(w[4] * w[4] + w[5] * w[5] - 1) < 1e-10);
   CUDA(cudaFree(x));
   CUDA(cudaFree(s.workspace));
 }
-struct Aggressive : Config<2, 2, 3, 3, 2> {
-  static constexpr double gamma = 0, step = 2e7, cap = 2e7;
-};
+using Aggressive = Config<2, 2, 3, 3, 2>;
 static void polar_accuracy_or_rollback() {
   State<Aggressive> s{};
+  s.gamma = 0;
+  s.step = s.cap = 2e7;
   s.bytes = workspace_bytes(s);
   CUDA(cudaMallocManaged(&s.workspace, s.bytes));
   float *x;
@@ -145,7 +172,7 @@ static void polar_accuracy_or_rollback() {
   for (int i = 0; i < 6; ++i)
     x[i] = float(i >= 4);
   CUDA(initialize(s));
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   if (s.status())
     REQUIRE(s.version() == 0 && s.samples() == 0);
@@ -182,8 +209,8 @@ static void rotated_subspace_33() {
       }
     }
   CUDA(initialize(s));
-  CUDA(train(s, x));
-  CUDA(project(s, x, u, r, rho, res, ev));
+  CUDA(train(s, x, s.max_train_rows));
+  CUDA(project(s, x, s.max_project_rows, u, r, rho, res, ev));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && std::fabs(*rho - 1) < 1e-6);
   for (int c = 0; c < k; ++c) {
@@ -197,21 +224,21 @@ static void rotated_subspace_33() {
   x[k] = 2;
   for (int i = d; i < n * d; ++i)
     x[i] = x[i % d];
-  CUDA(project(s, x, u, r, rho, res));
+  CUDA(project(s, x, s.max_project_rows, u, r, rho, res));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(std::fabs(*rho - .2) < 1e-6 && std::fabs(*r - 2) < 2e-5 &&
           std::fabs(res[0] + 1.6) < 1e-5 && std::fabs(res[k] - 1.2) < 1e-5);
   float before[k];
   for (int j = 0; j < k; ++j)
     before[j] = u[j];
-  CUDA(train(s, x));
-  CUDA(project(s, x, u, r, rho));
+  CUDA(train(s, x, s.max_train_rows));
+  CUDA(project(s, x, s.max_project_rows, u, r, rho));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.version() == 1);
   for (int j = 0; j < k; ++j)
     REQUIRE(before[j] == u[j]);
   CUDA(publish(s));
-  CUDA(project(s, x, u, r, rho));
+  CUDA(project(s, x, s.max_project_rows, u, r, rho));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 2 && *rho > .2);
   CUDA(cudaFree(x));
@@ -233,11 +260,11 @@ static double outlier_step(float scale) {
   x[0] = -scale;
   x[2] = scale;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   x[0] = x[2] = 0;
   x[14] = x[15] = 100 * scale;
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0);
   double eta = s.control()->eta;
@@ -261,7 +288,7 @@ static void long_rank_one_burn() {
     for (int j = 0; j < s.d; ++j)
       x[b * s.d + j] = scales[b] * (j ? 1.f : 44040192.f);
   CUDA(initialize(s));
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 1);
   auto w = s.display_basis();
@@ -297,21 +324,21 @@ static void scheduled_trajectory() {
   x[14] = 1;
   x[17] = -1;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.updates() == 0 && s.version() == 1);
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() != 0 && s.samples() == 6 && s.version() == 1);
   for (int step = 1; step <= 100; ++step) {
     if (step == 16) {
       x[0] = std::numeric_limits<float>::quiet_NaN();
-      CUDA(train(s, x));
+      CUDA(train(s, x, s.max_train_rows));
       CUDA(cudaDeviceSynchronize());
       REQUIRE(s.status() != 0 && s.updates() == 15 && s.version() == 1);
       x[0] = 3;
     }
-    CUDA(train(s, x));
+    CUDA(train(s, x, s.max_train_rows));
     if (step == 21)
       CUDA(publish(s));
     CUDA(cudaDeviceSynchronize());
@@ -319,7 +346,7 @@ static void scheduled_trajectory() {
             s.samples() == 6 * (step + 1));
     REQUIRE(s.version() == 1 + step / 16 + (step >= 21));
   }
-  CUDA(project(s, x, u, r, rho));
+  CUDA(project(s, x, s.max_project_rows, u, r, rho));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && std::fabs(*rho - 13. / 14) < 1e-4);
   const float *w = s.display_basis();
@@ -363,7 +390,7 @@ static void near_plane_residual() {
   x[2] = dc - 3;
   x[3] = dc - 4;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0);
   const double a = s.display_basis()[0], b = s.display_basis()[1];
@@ -372,7 +399,8 @@ static void near_plane_residual() {
   const double expected = std::hypot(r0, r1);
   REQUIRE(expected > 0 && expected < 1e-6);
   for (bool vector_requested : {false, true}) {
-    CUDA(project(s, x, coords, norm, ratio, vector_requested ? res : nullptr));
+    CUDA(project(s, x, s.max_project_rows, coords, norm, ratio,
+                 vector_requested ? res : nullptr));
     CUDA(cudaDeviceSynchronize());
     REQUIRE(s.status() == 0 && std::fabs(*coords - y) < 5e-7);
     REQUIRE(std::fabs(*norm - expected) <= 1e-5 * expected);
@@ -388,13 +416,13 @@ static void near_plane_residual() {
   CUDA(cudaFree(ratio));
   CUDA(cudaFree(s.workspace));
 }
-struct FrozenDisplay : Config<2, 1, 2, 1, 2, 1> {
-  static constexpr double alpha = 0;
-};
+using FrozenDisplay = Config<2, 1, 2, 1, 2>;
 // Inject a singular display into the device workspace so training succeeds but
 // the automatic publication's polar factor cannot be formed.
 static void failed_auto_publish() {
   State<FrozenDisplay> s{};
+  s.publish_every = 1;
+  s.alpha = 0;
   s.bytes = workspace_bytes(s);
   CUDA(cudaMallocManaged(&s.workspace, s.bytes));
   float *x;
@@ -404,13 +432,13 @@ static void failed_auto_publish() {
   x[2] = 1;
   x[3] = 0;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 1);
   detail::Mem m(s);
   const float saved = m.display[0];
   m.display[0] = 0;
-  CUDA(train(s, x));
+  CUDA(train(s, x, s.max_train_rows));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 5 && s.version() == 1 && s.samples() == 4 &&
           s.updates() == 1);
@@ -426,8 +454,9 @@ static void failed_auto_publish() {
 // A moving rank-one covariance tests the update itself: leaving the learning
 // basis frozen passes a stationary-spectrum test, but not this trajectory.
 static void moving_rank_one_oracle() {
-  using C = Config<2, 1, 2, 2, 2, 10>;
+  using C = Config<2, 1, 2, 2, 2>;
   State<C> s{};
+  s.publish_every = 10;
   s.bytes = workspace_bytes(s);
   CUDA(cudaMallocManaged(&s.workspace, s.bytes));
   float *x, *coords, *norms;
@@ -441,7 +470,7 @@ static void moving_rank_one_oracle() {
   x[2] = -1;
   x[3] = 0;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   double wx = 1, wy = 0, trace = 1, mx = 0, my = 0;
   for (int t = 1; t <= 100; ++t) {
@@ -464,11 +493,11 @@ static void moving_rank_one_oracle() {
     const double forget = 1 - .99999 * .99999;
     mx += forget * (ax + bx) / 2;
     my += forget * (ay + by) / 2;
-    CUDA(train(s, x));
+    CUDA(train(s, x, s.max_train_rows));
     CUDA(cudaDeviceSynchronize());
     REQUIRE(s.status() == 0);
   }
-  CUDA(project(s, x, coords, norms, ratio));
+  CUDA(project(s, x, s.max_project_rows, coords, norms, ratio));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 11 && s.updates() == 100);
   const double a = s.display_basis()[0], b = s.display_basis()[1];
@@ -511,7 +540,7 @@ static void cancellation_projection() {
   for (int i = 0; i < 8; ++i)
     x[i] = 0;
   CUDA(initialize(s));
-  CUDA(warm_start(s, x));
+  CUDA(warm_start(s, x, s.burn));
   CUDA(cudaDeviceSynchronize());
   REQUIRE(s.status() == 0 && s.version() == 1);
   const float h = float(1 / std::sqrt(2.));
@@ -526,8 +555,8 @@ static void cancellation_projection() {
   for (int j = 0; j < 4; ++j)
     x[4 + j] = -x[j];
   for (bool with_vector : {false, true}) {
-    CUDA(project(s, x, coords, norms, ratio, with_vector ? residual : nullptr,
-                 eig));
+    CUDA(project(s, x, s.max_project_rows, coords, norms, ratio,
+                 with_vector ? residual : nullptr, eig));
     CUDA(cudaDeviceSynchronize());
     REQUIRE(s.status() == 0);
     for (int r = 0; r < 2; ++r)
@@ -564,7 +593,7 @@ static void odd_fallback_eigensystem() {
   for (int i = 0; i < n; ++i)
     for (int j = 0; j < n; ++j)
       m.mat[i * n + j] = (i == j ? 2. : std::abs(i - j) == 1 ? .25 : 0.);
-  detail::large_jacobi<n, false><<<1, 256>>>(m);
+  detail::large_jacobi<false><<<1, 256>>>(m, n);
   CUDA(cudaGetLastError());
   CUDA(cudaDeviceSynchronize());
   REQUIRE(!s.status());

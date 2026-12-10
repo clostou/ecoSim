@@ -9,42 +9,68 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#ifndef STREAM_PCA_FAST_PATH
+#define STREAM_PCA_FAST_PATH 1
+#endif
+
 namespace stream_pca {
+enum WarningFlags : unsigned {
+  WARN_NONE = 0,
+  WARN_FAST_EXTREME_LARGE = 1u,
+  WARN_FAST_EXTREME_SMALL = 2u,
+  WARN_FAST_NS_DOMAIN_FALLBACK = 4u,
+  WARN_FAST_NS_RESIDUAL_FALLBACK = 8u
+};
+/** @brief Synchronized diagnostic snapshot; counts and extrema are cumulative.
+ */
+struct Diagnostics {
+  int status;
+  unsigned warnings, fallback_count;
+  double max_abs_centered, min_nonzero_row_peak, min_ns_gerschgorin;
+  unsigned long long seen, updates, version;
+  double last_proj_energy, last_total_energy;
+};
 namespace detail {
 struct Control {
   unsigned long long seen, version, updates;
+  int initialized_d, initialized_burn, fast_dot_fallback;
+  unsigned warnings, fallback_count;
+  double max_abs_centered, min_nonzero_row_peak, min_ns_gerschgorin;
+  double last_proj_energy, last_total_energy;
   int error, prefix, online, crossing, publishing;
   double trace, eta, drift, next_trace, next_eta, next_drift;
 };
 } // namespace detail
-/** @brief Compile-time PCA shape and policy. Derive a configuration to override
- * scalar constants; PublishEvery == 0 disables periodic publication. */
-template <int D, int K, int TrainRows, int ProjectRows, int BurnRows = 512,
-          int PublishEvery = 16>
+/** @brief Static storage capacities; K also selects device solver geometry. */
+template <int MaxD, int K, int MaxTrainRows = 256, int MaxProjectRows = 16384,
+          int MaxBurnRows = 512>
 struct Config {
-  static constexpr int d = D, k = K, train_rows = TrainRows,
-                       project_rows = ProjectRows, burn = BurnRows,
-                       publish_every = PublishEvery;
-  static constexpr double forgetting = 1e-5, gamma = .999, step = .02, cap = .1,
-                          epsilon = 1e-24, alpha = 1;
+  static_assert(K > 0 && MaxD >= K && MaxTrainRows > 0 && MaxProjectRows > 0 &&
+                    MaxBurnRows >= 2,
+                "invalid PCA capacities");
+  static constexpr int max_d = MaxD, k = K, max_train_rows = MaxTrainRows,
+                       max_project_rows = MaxProjectRows,
+                       max_burn_rows = MaxBurnRows,
+                       max_capacity = MaxTrainRows > MaxProjectRows
+                                          ? MaxTrainRows
+                                          : MaxProjectRows;
 };
 /** @brief Non-owning device workspace descriptor. Copying does not clone the
  * instance. Serialize operations on each workspace (events across streams).
  * Inspect accessors on device, or after synchronization on managed memory.
  * Bases have shape [d,k], row-major. */
 template <class C> struct State : C {
-  static_assert(C::d > 0 && C::k > 0 && C::k <= C::d && C::burn > 0 &&
-                    C::train_rows > 0 && C::project_rows > 0 &&
-                    C::publish_every >= 0,
-                "invalid PCA shape or publish cadence");
-  static_assert(C::forgetting >= 0 && C::forgetting <= 1 && C::gamma >= 0 &&
-                    C::gamma <= 1 && C::alpha >= 0 && C::alpha <= 1 &&
-                    C::step > 0 && C::step <= DBL_MAX && C::cap > 0 &&
-                    C::cap <= DBL_MAX && C::epsilon > 0 &&
-                    C::epsilon <= DBL_MAX,
-                "invalid PCA hyperparameter");
-  static constexpr int capacity =
-      C::train_rows > C::project_rows ? C::train_rows : C::project_rows;
+  int d = C::max_d,
+      burn = C::max_burn_rows; ///< Packed shape; fixed at initialize.
+  int publish_every =
+      16; ///< Successful online updates per publication; zero disables.
+  double forgetting = 1e-5, gamma = .999, step = .02, cap = .1, epsilon = 1e-24,
+         alpha = 1.;
+  double fast_max_abs = 1e4, fast_min_abs = 1e-6;
+  int initialized_d = 0,
+      initialized_burn =
+          0;    ///< Internal shape binding, copied with the descriptor.
+  int rows = 0; ///< Internal launch extent, set on a private descriptor copy.
   void *workspace = nullptr;
   size_t bytes = 0; ///< Caller-owned cudaMalloc-aligned storage and size.
   __host__ __device__ const detail::Control *control() const {
@@ -55,6 +81,7 @@ template <class C> struct State : C {
   } ///< Last operation: 0 OK, 1 nonfinite, 2 solver failure, 3 not ready,
     ///< 4 warm_start on nonempty state, 5 automatic publish failed (training
     ///< committed).
+  __host__ __device__ unsigned warnings() const { return control()->warnings; }
   __host__ __device__ auto updates() const { return control()->updates; }
   __host__ __device__ auto samples() const { return control()->seen; }
   __host__ __device__ auto version() const { return control()->version; }
@@ -67,7 +94,8 @@ namespace detail {
 // FP32 persistent bases and burn samples; FP64 solver and reduction scratch.
 struct Mem {
   Control *h;
-  float *display, *learn, *burnx;
+  float *display, *burnx;
+  double *learn, *gram_parts;
   double *seed, *raw, *trial, *dm, *lm, *sm, *tm, *mat, *vec, *cross, *rot, *y,
       *energy, *angles, *jacobi;
   size_t count = 0;
@@ -87,9 +115,13 @@ struct Mem {
   template <class C>
   __host__ __device__ explicit Mem(State<C> s) : h((Control *)s.workspace) {
     double *p = h ? (double *)(h + 1) : nullptr;
-    size_t d = s.d, k = s.k, b = s.burn, n = s.capacity, m = k > b ? k : b;
+    size_t d = C::max_d, k = C::k, b = C::max_burn_rows, n = C::max_capacity,
+           m = k > b ? k : b;
     display = floats(p, d * k);
-    learn = floats(p, d * k);
+    learn = take(p, d * k);
+    if (k * k > SIZE_MAX / 64)
+      valid = false;
+    gram_parts = take(p, 64 * k * k);
     seed = take(p, d * k);
     raw = take(p, d * k);
     trial = take(p, d * k);
@@ -123,17 +155,30 @@ template <class C> inline size_t workspace_bytes(State<C> s) {
   return m.valid ? sizeof(detail::Control) + m.count * sizeof(double) : 0;
 }
 namespace detail {
-template <class C> inline bool valid(State<C> s) {
+template <class C> inline bool valid_config(State<C> s) {
   auto n = workspace_bytes(s);
-  return n && s.workspace && !(uintptr_t(s.workspace) % alignof(Control)) &&
-         s.bytes >= n;
+  return s.d >= C::k && s.d <= C::max_d && s.burn >= 2 &&
+         s.burn <= C::max_burn_rows && s.publish_every >= 0 && s.gamma >= 0 &&
+         s.gamma <= 1 && s.alpha >= 0 && s.alpha <= 1 && s.forgetting >= 0 &&
+         s.forgetting <= 1 && s.step > 0 && s.step <= DBL_MAX && s.cap > 0 &&
+         s.cap <= DBL_MAX && s.epsilon > 0 && s.epsilon <= DBL_MAX &&
+         s.fast_min_abs > 0 && s.fast_min_abs <= s.fast_max_abs &&
+         s.fast_max_abs <= DBL_MAX && n && s.workspace &&
+         !(uintptr_t(s.workspace) % alignof(Control)) && s.bytes >= n;
+}
+template <class C> inline bool valid(State<C> s) {
+  return valid_config(s) && s.d == s.initialized_d &&
+         s.burn == s.initialized_burn;
+}
+template <class C> __device__ inline bool bound(State<C> s) {
+  return s.d == s.control()->initialized_d &&
+         s.burn == s.control()->initialized_burn;
 }
 inline int grid(size_t n) {
   return int(n > 65535 * 128ull ? 65535 : (n + 127) / 128);
 }
-template <auto Fn, size_t count, bool Publishing = false, class C,
-          class... Args>
-static __global__ void map(State<C> s, Args... args) {
+template <auto Fn, bool Publishing = false, class C, class... Args>
+static __global__ void map(State<C> s, size_t count, Args... args) {
   if constexpr (Publishing)
     if (!s.control()->publishing)
       return;
@@ -141,8 +186,8 @@ static __global__ void map(State<C> s, Args... args) {
        i += size_t(gridDim.x) * blockDim.x)
     Fn(s, i, args...);
 }
-template <auto Fn, size_t count, class C>
-static __global__ void warm_map(State<C> s) {
+template <auto Fn, class C>
+static __global__ void warm_map(State<C> s, size_t count) {
   if (!s.control()->crossing || s.status())
     return;
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
@@ -226,17 +271,15 @@ template <int n> __device__ inline bool eig(double *a, double *v) {
 // use disjoint axes; odd orders have a dummy axis. The two-sided update owns a
 // whole 2x2 tile, explicitly mirrors its transpose, and therefore never reads
 // another lane's writes.
-template <int N>
-__device__ inline void jacobi_pair(int r, int i, int &p, int &q) {
-  constexpr int ring = (N - 1) / 2 * 2 + 1;
+__device__ inline void jacobi_pair(int N, int r, int i, int &p, int &q) {
+  const int ring = (N - 1) / 2 * 2 + 1;
   p = !i ? ring : (r + i >= ring ? r + i - ring : r + i);
   q = r >= i ? r - i : r - i + ring;
 }
-template <int N>
-__device__ inline bool jacobi_pivot(double *a, double *cs, double *sn, int r,
-                                    int i) {
+__device__ inline bool jacobi_pivot(int N, double *a, double *cs, double *sn,
+                                    int r, int i) {
   int p, q;
-  jacobi_pair<N>(r, i, p, q);
+  jacobi_pair(N, r, i, p, q);
   cs[i] = 1.;
   sn[i] = 0.;
   if (p >= N || q >= N)
@@ -254,14 +297,13 @@ __device__ inline bool jacobi_pivot(double *a, double *cs, double *sn, int r,
   a[pq] = a[size_t(q) * N + p] = 0.;
   return true;
 }
-template <int N>
-__device__ inline void jacobi_tile(double *a, const double *cs,
+__device__ inline void jacobi_tile(int N, double *a, const double *cs,
                                    const double *sn, int r, int i, int j) {
   if (i <= j || (sn[i] == 0. && sn[j] == 0.))
     return;
   int p, q, h, k;
-  jacobi_pair<N>(r, i, p, q);
-  jacobi_pair<N>(r, j, h, k);
+  jacobi_pair(N, r, i, p, q);
+  jacobi_pair(N, r, j, h, k);
   // Only pair zero can contain the dummy axis, and it is always its first axis.
   size_t P = size_t(p) * N, Q = size_t(q) * N, H = size_t(h) * N,
          K = size_t(k) * N;
@@ -276,13 +318,12 @@ __device__ inline void jacobi_tile(double *a, const double *cs,
   a[P + k] = a[K + p] = b * sn[j] + c * cs[j];
   a[Q + k] = a[K + q] = d * sn[j] + e * cs[j];
 }
-template <int N>
-__device__ inline void jacobi_vec(double *v, const double *cs, const double *sn,
-                                  int r, int row, int i) {
+__device__ inline void jacobi_vec(int N, double *v, const double *cs,
+                                  const double *sn, int r, int row, int i) {
   if (sn[i] == 0.)
     return;
   int p, q;
-  jacobi_pair<N>(r, i, p, q);
+  jacobi_pair(N, r, i, p, q);
   v += size_t(row) * N;
   double x = v[p], y = v[q];
   v[p] = cs[i] * x - sn[i] * y;
@@ -290,7 +331,7 @@ __device__ inline void jacobi_vec(double *v, const double *cs, const double *sn,
 }
 // Sorting only touches diagonals and eigenvector columns, never eigenvector
 // signs.
-template <int N> __device__ inline void jacobi_sort(double *a, double *v) {
+__device__ inline void jacobi_sort(int N, double *a, double *v) {
   __shared__ int pivot;
   for (int i = 0; i < N - 1; ++i) {
     if (!threadIdx.x) {
@@ -316,12 +357,14 @@ template <int N> __device__ inline void jacobi_sort(double *a, double *v) {
 }
 // Small polar, alignment, projection-spectrum and burn solvers: both dense
 // factors stay in shared memory. Larger non-menu online K retains cyclic eig.
-template <int N> __device__ inline bool solver_eig(double *ga, double *gv) {
-  if constexpr (N > 48)
-    return eig<N>(ga, gv);
+template <int MaxN>
+__device__ inline bool solver_eig(double *ga, double *gv, int N = MaxN) {
+  if constexpr (MaxN > 48)
+    return eig<MaxN>(ga, gv);
   else {
-    constexpr int L = (N + 1) / 2;
-    __shared__ double a[N * N], v[N * N], cs[L], sn[L];
+    const int L = N / 2 + N % 2;
+    __shared__ double a[MaxN * MaxN], v[MaxN * MaxN], cs[(MaxN + 1) / 2],
+        sn[(MaxN + 1) / 2];
     for (int t = threadIdx.x; t < N * N; t += blockDim.x) {
       a[t] = ga[t];
       v[t] = t / N == t % N;
@@ -332,17 +375,17 @@ template <int N> __device__ inline bool solver_eig(double *ga, double *gv) {
       bool changed = false;
       for (int r = 0; r < 2 * L - 1; ++r) {
         for (int i = threadIdx.x; i < L; i += blockDim.x)
-          changed |= jacobi_pivot<N>(a, cs, sn, r, i);
+          changed |= jacobi_pivot(N, a, cs, sn, r, i);
         __syncthreads();
         for (int t = threadIdx.x; t < L * L; t += blockDim.x)
-          jacobi_tile<N>(a, cs, sn, r, t / L, t % L);
+          jacobi_tile(N, a, cs, sn, r, t / L, t % L);
         for (int t = threadIdx.x; t < N * L; t += blockDim.x)
-          jacobi_vec<N>(v, cs, sn, r, t / L, t % L);
+          jacobi_vec(N, v, cs, sn, r, t / L, t % L);
         __syncthreads();
       }
       done = !__syncthreads_or(changed);
     }
-    jacobi_sort<N>(a, v);
+    jacobi_sort(N, a, v);
     for (int t = threadIdx.x; t < N * N; t += blockDim.x) {
       gv[t] = v[t];
       if (t / N == t % N)
@@ -355,7 +398,7 @@ template <int N> __device__ inline bool solver_eig(double *ga, double *gv) {
 struct JacobiBlock {
   __device__ void sync() { __syncthreads(); }
 };
-template <int N, bool Coop> static __global__ void large_jacobi(Mem m) {
+template <bool Coop> static __global__ void large_jacobi(Mem m, int N) {
   if (!m.h->crossing || m.h->error)
     return;
   auto group = [] {
@@ -364,7 +407,7 @@ template <int N, bool Coop> static __global__ void large_jacobi(Mem m) {
     else
       return JacobiBlock{};
   }();
-  constexpr int L = (N + 1) / 2;
+  const int L = N / 2 + N % 2;
   size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x,
          stride = size_t(gridDim.x) * blockDim.x;
   double *cs = m.jacobi, *sn = cs + L;
@@ -380,12 +423,12 @@ template <int N, bool Coop> static __global__ void large_jacobi(Mem m) {
     bool local = false;
     for (int r = 0; r < 2 * L - 1; ++r) {
       for (size_t i = tid; i < L; i += stride)
-        local |= jacobi_pivot<N>(m.mat, cs, sn, r, int(i));
+        local |= jacobi_pivot(N, m.mat, cs, sn, r, int(i));
       group.sync();
       for (size_t t = tid; t < size_t(L) * L; t += stride)
-        jacobi_tile<N>(m.mat, cs, sn, r, int(t / L), int(t % L));
+        jacobi_tile(N, m.mat, cs, sn, r, int(t / L), int(t % L));
       for (size_t t = tid; t < size_t(N) * L; t += stride)
-        jacobi_vec<N>(m.vec, cs, sn, r, int(t / L), int(t % L));
+        jacobi_vec(N, m.vec, cs, sn, r, int(t / L), int(t % L));
       group.sync();
     }
     if (local)
@@ -395,21 +438,20 @@ template <int N, bool Coop> static __global__ void large_jacobi(Mem m) {
     group.sync();
   }
   if (!blockIdx.x) {
-    jacobi_sort<N>(m.mat, m.vec);
+    jacobi_sort(N, m.mat, m.vec);
     if (!done && !threadIdx.x)
       m.h->error = 2;
   }
 }
-template <int N> static __global__ void small_warm_solve(Mem m) {
+static __global__ void small_warm_solve(Mem m, int N) {
   if (!m.h->crossing || m.h->error)
     return;
-  if (!solver_eig<N>(m.mat, m.vec) && !threadIdx.x)
+  if (!solver_eig<48>(m.mat, m.vec, N) && !threadIdx.x)
     m.h->error = 2;
 }
-template <int N>
-inline cudaError_t launch_warm_solver(Mem m, cudaStream_t stream) {
-  if constexpr (N <= 48)
-    small_warm_solve<N><<<1, 128, 0, stream>>>(m);
+inline cudaError_t launch_warm_solver(Mem m, int N, cudaStream_t stream) {
+  if (N <= 48)
+    small_warm_solve<<<1, 128, 0, stream>>>(m, N);
   else {
     // Cache only launch geometry, per specialization, device and calling
     // thread. Never cache a device pointer or use the host to inspect PCA
@@ -429,20 +471,21 @@ inline cudaError_t launch_warm_solver(Mem m, cudaStream_t stream) {
                                         dev)) != cudaSuccess)
           return e;
         if ((e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                 &active, large_jacobi<N, true>, 256, 0)) != cudaSuccess)
+                 &active, large_jacobi<true>, 256, 0)) != cudaSuccess)
           return e;
       }
-      size_t work = (size_t(N) * ((N + 1) / 2) + 255) / 256;
-      blocks = (sm * active > work) ? int(work) : sm * active;
+      blocks = sm * active;
       last = dev;
     }
-    if (blocks > 1) {
-      void *args[] = {&m};
-      return cudaLaunchCooperativeKernel((const void *)large_jacobi<N, true>,
-                                         dim3(blocks), dim3(256), args, 0,
-                                         stream);
+    size_t work = (size_t(N) * (N / 2 + N % 2) + 255) / 256;
+    int launch_blocks = work < blocks ? int(work) : blocks;
+    if (launch_blocks > 1) {
+      void *args[] = {&m, &N};
+      return cudaLaunchCooperativeKernel((const void *)large_jacobi<true>,
+                                         dim3(launch_blocks), dim3(256), args,
+                                         0, stream);
     }
-    large_jacobi<N, false><<<1, 256, 0, stream>>>(m);
+    large_jacobi<false><<<1, 256, 0, stream>>>(m, N);
   }
   return cudaGetLastError();
 }
@@ -468,10 +511,10 @@ __device__ inline double burn_sum(double z, double *parts) {
   return out;
 }
 template <class C>
-static __global__ void cooperative_burn_complete(State<C>, Mem m) {
+static __global__ void cooperative_burn_complete(State<C> s, Mem m) {
   if (!m.h->crossing || m.h->error)
     return;
-  constexpr int B = C::burn, D = C::d, K = C::k;
+  const int B = s.burn, D = s.d, K = C::k;
   __shared__ double parts[32];
   const double tol =
       sqrt(fmax(0., m.mat[0])) * DBL_EPSILON * 32 * fmax(double(D), double(B));
@@ -560,14 +603,65 @@ template <int d, int k> __device__ inline bool complete(double *w, int first) {
   }
   return true;
 }
+static __global__ void reset_control(Control *h, int d, int burn) {
+  *h = {};
+  h->initialized_d = d;
+  h->initialized_burn = burn;
+  h->min_nonzero_row_peak = h->min_ns_gerschgorin = DBL_MAX;
+}
 } // namespace detail
-/** @brief Reset counters asynchronously; the instance is not ready until burn
- * rows arrive. */
+/** @brief Bind the packed shape and reset the caller-owned workspace on stream.
+ */
 template <class C>
-inline cudaError_t initialize(State<C> s, cudaStream_t stream = nullptr) {
+inline cudaError_t initialize(State<C> &s, cudaStream_t stream = nullptr) {
+  if (!detail::valid_config(s))
+    return cudaErrorInvalidValue;
+  detail::reset_control<<<1, 1, 0, stream>>>(detail::Mem(s).h, s.d, s.burn);
+  auto e = cudaGetLastError();
+  if (e == cudaSuccess) {
+    s.initialized_d = s.d;
+    s.initialized_burn = s.burn;
+  }
+  return e;
+}
+/** @brief Clear the warning mask on stream without resetting cumulative
+ * diagnostics. */
+template <class C>
+inline cudaError_t clear_warnings(State<C> s, cudaStream_t stream = nullptr) {
   if (!detail::valid(s))
     return cudaErrorInvalidValue;
-  return cudaMemsetAsync(s.workspace, 0, sizeof(detail::Control), stream);
+  return cudaMemsetAsync(&detail::Mem(s).h->warnings, 0, sizeof(unsigned),
+                         stream);
+}
+/** @brief Synchronize stream and copy the control snapshot to host; optionally
+ * consume its mask. */
+template <class C>
+inline cudaError_t pull_diagnostics(const State<C> &s, Diagnostics *out,
+                                    bool clear = true,
+                                    cudaStream_t stream = nullptr) {
+  if (!detail::valid(s) || !out)
+    return cudaErrorInvalidValue;
+  detail::Control h;
+  auto e = cudaMemcpyAsync(&h, s.workspace, sizeof(h), cudaMemcpyDeviceToHost,
+                           stream);
+  if (e != cudaSuccess || (e = cudaStreamSynchronize(stream)) != cudaSuccess)
+    return e;
+  if (h.initialized_d != s.d || h.initialized_burn != s.burn)
+    return cudaErrorInvalidValue;
+  *out = {h.error,
+          h.warnings,
+          h.fallback_count,
+          h.max_abs_centered,
+          h.min_nonzero_row_peak,
+          h.min_ns_gerschgorin,
+          h.seen,
+          h.updates,
+          h.version,
+          h.last_proj_energy,
+          h.last_total_energy};
+  if (clear && (e = clear_warnings(s, stream)) == cudaSuccess)
+    e = cudaStreamSynchronize(stream);
+  return e;
 }
 
 namespace detail {
@@ -627,11 +721,17 @@ __device__ inline int rank_of(const double *a, int n, int limit, int scale) {
 namespace train_stage {
 /** @brief Train stage: begin. Call once per logical element (see train for
  * extent and order). */
-template <class C, int b, bool Warm>
+template <class C, bool Warm>
 __device__ inline void begin(State<C> s, size_t i) {
   detail::Mem m(s);
   const size_t B = s.burn;
-  m.h->publishing = 0;
+  const int b = s.rows;
+  m.h->publishing = m.h->fast_dot_fallback = 0;
+  if (!detail::bound(s) || m.h->seen > ULLONG_MAX - unsigned(b)) {
+    m.h->prefix = m.h->online = m.h->crossing = 0;
+    m.h->error = 2;
+    return;
+  }
   if (Warm && m.h->seen) {
     m.h->prefix = m.h->crossing = m.h->online = 0;
     m.h->error = 4;
@@ -694,7 +794,7 @@ template <class C> __device__ inline void burn_gram(State<C> s, size_t i) {
  * for extent and order). */
 template <class C> __device__ inline void burn_lift(State<C> s, size_t i) {
   detail::Mem m(s);
-  constexpr size_t D = C::d, K = C::k, B = C::burn;
+  const size_t D = s.d, K = C::k, B = s.burn;
   if (!m.h->crossing || m.h->error)
     return;
   size_t f = i / K, c = i % K;
@@ -776,8 +876,7 @@ template <class C> __device__ inline void commit(State<C> s, size_t i) {
 
 /** @brief Train stage: metadata. Call once per logical element (see train
  * for extent and order). */
-template <class C, int b>
-__device__ inline void metadata(State<C> s, size_t i) {
+template <class C> __device__ inline void metadata(State<C> s, size_t i) {
   detail::Mem m(s);
 
   if (m.h->error)
@@ -788,11 +887,11 @@ __device__ inline void metadata(State<C> s, size_t i) {
     m.h->trace = m.h->next_trace;
   if (m.h->online)
     m.h->eta = m.h->next_eta;
-  m.h->seen += b;
+  m.h->seen += s.rows;
   if (m.h->online) {
     ++m.h->updates;
-    if constexpr (C::publish_every > 0)
-      m.h->publishing = (m.h->updates % C::publish_every == 0);
+    if (s.publish_every > 0)
+      m.h->publishing = (m.h->updates % s.publish_every == 0);
   }
 }
 
@@ -809,10 +908,10 @@ __device__ inline double matrix_warp_sum(double x) {
 // Exact FP64 dots, including for the still-FP64 crossing seed. One warp
 // visits contiguous features per row, accumulating a few axes per scan.
 template <class C, class Weight>
-__device__ inline void matrix_precise_row(const float *x, const double *mu,
-                                          const Weight *w, double *y,
-                                          float *coords, double *energy) {
-  constexpr int D = C::d, K = C::k, A = K < 4 ? K : 4;
+__device__ inline void
+matrix_precise_row(const float *x, const double *mu, const Weight *w, double *y,
+                   float *coords, double *energy, int D) {
+  constexpr int K = C::k, A = K < 4 ? K : 4;
   const int lane = threadIdx.x & 31;
   for (size_t c = 0; c < K; c += A) {
     double z[A] = {}, e = 0;
@@ -852,18 +951,18 @@ static __global__ void scores_rows(State<C> s, const float *x) {
   size_t row = size_t(blockIdx.x) * 4 + threadIdx.x / 32;
   if (row >= m.h->online)
     return;
-  const float *a = x + (row + m.h->prefix) * C::d;
+  const float *a = x + (row + m.h->prefix) * s.d;
   if (m.h->crossing)
     detail::matrix_precise_row<C>(a, m.sm, m.seed, m.y + row * C::k, nullptr,
-                                  m.energy + row);
+                                  m.energy + row, s.d);
   else
     detail::matrix_precise_row<C>(a, m.lm, m.learn, m.y + row * C::k, nullptr,
-                                  m.energy + row);
+                                  m.energy + row, s.d);
 }
 template <class C>
 inline cudaError_t launch_scores(State<C> s, const float *x,
                                  cudaStream_t stream) {
-  scores_rows<<<1 + (C::train_rows - 1) / 4, 128, 0, stream>>>(s, x);
+  scores_rows<<<1 + (s.rows - 1) / 4, 128, 0, stream>>>(s, x);
   return cudaGetLastError();
 }
 
@@ -871,7 +970,7 @@ inline cudaError_t launch_scores(State<C> s, const float *x,
 template <class C>
 static __global__ void gradient_tiles(State<C> s, const float *x) {
   constexpr int A = C::k < 4 ? C::k : 4;
-  constexpr size_t K = C::k, D = C::d, nf = (D + 31) / 32;
+  const size_t K = C::k, D = s.d, nf = (D + 31) / 32;
   detail::Mem m(s);
   int n = m.h->online;
   if (m.h->error || !n)
@@ -907,9 +1006,9 @@ static __global__ void gradient_tiles(State<C> s, const float *x) {
 template <class C>
 inline cudaError_t launch_gradient(State<C> s, const float *x,
                                    cudaStream_t stream) {
-  constexpr size_t tiles = ((size_t(C::d) + 31) / 32) *
-                           ((size_t(C::k) + 4 * (C::k < 4 ? C::k : 4) - 1) /
-                            (4 * (C::k < 4 ? C::k : 4)));
+  const size_t tiles = ((size_t(s.d) + 31) / 32) *
+                       ((size_t(C::k) + 4 * (C::k < 4 ? C::k : 4) - 1) /
+                        (4 * (C::k < 4 ? C::k : 4)));
   gradient_tiles<<<int(tiles > 65535 ? 65535 : tiles), 128, 0, stream>>>(s, x);
   return cudaGetLastError();
 }
@@ -921,10 +1020,10 @@ static __global__ void narrow_coordinates(State<C> s, const float *x,
                                           float *coords) {
   detail::Mem m(s);
   size_t r = size_t(blockIdx.x) * 4 + threadIdx.x / 32;
-  if (m.h->error || r >= C::project_rows)
+  if (m.h->error || r >= s.rows)
     return;
-  detail::matrix_precise_row<C>(x + r * C::d, m.dm, m.display, m.y + r * C::k,
-                                coords + r * C::k, m.energy + r);
+  detail::matrix_precise_row<C>(x + r * s.d, m.dm, m.display, m.y + r * C::k,
+                                coords + r * C::k, m.energy + r, s.d);
 }
 
 // 16 samples x 32 axes per CTA. Each warp consumes the same weight tile
@@ -933,8 +1032,8 @@ static __global__ void narrow_coordinates(State<C> s, const float *x,
 template <class C>
 static __global__ void centered_tiles(State<C> s, const float *x,
                                       float *coords) {
-  constexpr size_t K = C::k, D = C::d, R = C::project_rows;
-  constexpr size_t nk = (K + 31) / 32, tiles = ((R + 15) / 16) * nk;
+  const size_t K = C::k, D = s.d, R = s.rows;
+  const size_t nk = (K + 31) / 32, tiles = ((R + 15) / 16) * nk;
   detail::Mem m(s);
   if (m.h->error)
     return;
@@ -993,10 +1092,10 @@ template <class C>
 static __global__ void finish_rows(State<C> s, const float *x,
                                    float * /*coords*/, float *norms,
                                    float *residual) {
-  constexpr size_t K = C::k, D = C::d;
+  const size_t K = C::k, D = s.d;
   detail::Mem m(s);
   size_t r = size_t(blockIdx.x) * 4 + threadIdx.x / 32;
-  if (m.h->error || r >= C::project_rows)
+  if (m.h->error || r >= s.rows)
     return;
   int lane = threadIdx.x & 31;
   const double *y = m.y + r * K;
@@ -1022,7 +1121,7 @@ static __global__ void finish_rows(State<C> s, const float *x,
       rem = detail::matrix_warp_sum(h);
   }
   if (!lane) {
-    m.energy[size_t(s.capacity) + r] = p;
+    m.energy[size_t(C::max_capacity) + r] = p;
     norms[r] = float(sqrt(fmax(0., rem)));
   }
 }
@@ -1035,9 +1134,9 @@ static __global__ void energy_ratio(State<C> s, double *ratio) {
   __shared__ double se[4], sp[4];
   int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
   double e = 0, p = 0;
-  for (size_t r = tid; r < C::project_rows; r += 128) {
+  for (size_t r = tid; r < s.rows; r += 128) {
     e += m.energy[r];
-    p += m.energy[size_t(s.capacity) + r];
+    p += m.energy[size_t(C::max_capacity) + r];
   }
   e = detail::matrix_warp_sum(e);
   p = detail::matrix_warp_sum(p);
@@ -1049,6 +1148,8 @@ static __global__ void energy_ratio(State<C> s, double *ratio) {
   if (!tid) {
     e = se[0] + se[1] + se[2] + se[3];
     p = sp[0] + sp[1] + sp[2] + sp[3];
+    m.h->last_total_energy = e;
+    m.h->last_proj_energy = p;
     *ratio = e ? fmin(1., p / e) : 0;
   }
 }
@@ -1057,12 +1158,12 @@ template <class C>
 inline cudaError_t launch_projection(State<C> s, const float *x, float *coords,
                                      float *norms, float *residual,
                                      double *ratio, cudaStream_t stream) {
-  constexpr int blocks = 1 + (C::project_rows - 1) / 4;
+  const int blocks = 1 + (s.rows - 1) / 4;
   if constexpr (C::k <= 2)
     narrow_coordinates<<<blocks, 128, 0, stream>>>(s, x, coords);
   else {
-    constexpr size_t tiles =
-        ((size_t(C::project_rows) + 15) / 16) * ((size_t(C::k) + 31) / 32);
+    const size_t tiles =
+        ((size_t(s.rows) + 15) / 16) * ((size_t(C::k) + 31) / 32);
     centered_tiles<<<int(tiles > 65535 ? 65535 : tiles), 128, 0, stream>>>(
         s, x, coords);
   }
@@ -1081,114 +1182,117 @@ template <bool Automatic, class C>
 inline cudaError_t submit_publish(State<C> s, cudaStream_t stream);
 
 template <bool Warm, class C>
-inline cudaError_t submit_train(State<C> s, const float *x,
+inline cudaError_t submit_train(State<C> s, const float *x, int b,
                                 cudaStream_t stream) {
-  constexpr int b = Warm ? C::burn : C::train_rows;
-  if (!detail::valid(s) || !x)
+  if (!detail::valid(s) ||
+      (Warm ? b != s.burn : (b < 0 || b > C::max_train_rows)) || (b && !x))
     return cudaErrorInvalidValue;
+  if (!b)
+    return cudaSuccess;
+  s.rows = b;
   detail::Mem m(s);
-  constexpr size_t D = C::d, K = C::k, B = C::burn;
-  if (constexpr size_t n = 1) {
-    detail::map<train_stage::begin<C, b, Warm>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  const size_t D = s.d, K = C::k, B = s.burn;
+  if (const size_t n = 1) {
+    detail::map<train_stage::begin<C, Warm>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = size_t(b) * D) {
-    detail::map<train_stage::collect<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s, x);
+  if (const size_t n = size_t(b) * D) {
+    detail::map<train_stage::collect<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n, x);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
 
-  if (constexpr size_t n = D) {
-    detail::warm_map<train_stage::burn_mean<C>, n>
+  if (const size_t n = D) {
+    detail::warm_map<train_stage::burn_mean<C>>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s);
+            s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = B * B) {
-    detail::warm_map<train_stage::burn_gram<C>, n>
+  if (const size_t n = B * B) {
+    detail::warm_map<train_stage::burn_gram<C>>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s);
+            s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (auto e = detail::launch_warm_solver<C::burn>(m, stream); e != cudaSuccess)
+  if (auto e = detail::launch_warm_solver(m, s.burn, stream); e != cudaSuccess)
     return e;
-  if (constexpr size_t n = D * K) {
-    detail::warm_map<train_stage::burn_lift<C>, n>
+  if (const size_t n = D * K) {
+    detail::warm_map<train_stage::burn_lift<C>>
         <<<(detail::grid(n) > 128 ? 128 : detail::grid(n)), 128, 0, stream>>>(
-            s);
+            s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = 1) {
+  if (const size_t n = 1) {
     detail::cooperative_burn_complete<<<1, 256, 0, stream>>>(s, m);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = size_t(b) * K) {
+  if (const size_t n = size_t(b) * K) {
     if (auto e = train_stage::launch_scores(s, x, stream); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = 1) {
-    detail::map<train_stage::step<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = 1) {
+    detail::map<train_stage::step<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = D * K) {
+  if (const size_t n = D * K) {
     if (auto e = train_stage::launch_gradient(s, x, stream); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = K * K) {
-    detail::map<train_stage::gram<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = K * K) {
+    detail::map<train_stage::gram<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
   detail::polar_solve<C::k, true><<<1, 128, 0, stream>>>(m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (constexpr size_t n = D * K) {
-    detail::map<train_stage::retract<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = D * K) {
+    detail::map<train_stage::retract<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = D * K) {
-    detail::map<train_stage::commit<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = D * K) {
+    detail::map<train_stage::commit<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = 1) {
-    detail::map<train_stage::metadata<C, b>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = 1) {
+    detail::map<train_stage::metadata<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if constexpr (!Warm && C::publish_every > 0)
+  if (!Warm && s.publish_every > 0)
     return submit_publish<true>(s, stream);
   return cudaSuccess;
 }
 } // namespace detail
-/** @brief Submit exactly C::train_rows rows [train_rows,d]. Training commits
- * transactionally, then publishes every C::publish_every successful online
- * updates. Status 5 means retry publish, not train. */
+/** @brief Submit rows packed [rows,d] samples; zero rows do not enqueue work.
+ * Training commits transactionally, then publishes every s.publish_every
+ * successful online updates. Status 5 means retry publish, not train. */
 template <class C>
-inline cudaError_t train(State<C> s, const float *x,
+inline cudaError_t train(State<C> s, const float *x, int rows,
                          cudaStream_t stream = nullptr) {
-  return detail::submit_train<false>(s, x, stream);
+  return detail::submit_train<false>(s, x, rows, stream);
 }
-/** @brief Submit exactly C::burn rows to an initialized empty instance.
+/** @brief Submit exactly s.burn rows to an initialized empty instance.
  * On a nonempty instance sets status 4 without modifying the trajectory. */
 template <class C>
-inline cudaError_t warm_start(State<C> s, const float *x,
+inline cudaError_t warm_start(State<C> s, const float *x, int rows,
                               cudaStream_t stream = nullptr) {
-  return detail::submit_train<true>(s, x, stream);
+  return detail::submit_train<true>(s, x, rows, stream);
 }
 /** @brief Project one row on one display axis, callable independently from any
  * device thread.
@@ -1253,7 +1357,9 @@ template <class C> __device__ inline void begin(State<C> s, size_t i) {
   detail::Mem m(s);
 
   m.h->publishing = 1;
-  m.h->error = m.h->version ? 0 : 3;
+  m.h->error = !detail::bound(s) || m.h->version == ULLONG_MAX
+                   ? 2
+                   : (m.h->version ? 0 : 3);
 }
 
 /** @brief Publish stage: correlation. Call once per logical element (see
@@ -1371,65 +1477,65 @@ inline cudaError_t submit_publish(State<C> s, cudaStream_t stream) {
   if (!detail::valid(s))
     return cudaErrorInvalidValue;
   detail::Mem m(s);
-  constexpr size_t D = C::d, K = C::k;
+  const size_t D = s.d, K = C::k;
   if constexpr (!Automatic) {
     constexpr size_t n = 1;
-    detail::map<publish_stage::begin<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+    detail::map<publish_stage::begin<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = K * K) {
-    detail::map<publish_stage::correlation<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = K * K) {
+    detail::map<publish_stage::correlation<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = K * K) {
-    detail::map<publish_stage::gram<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = K * K) {
+    detail::map<publish_stage::gram<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
   detail::align_solve<C::k><<<1, 128, 0, stream>>>(m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (constexpr size_t n = 1) {
-    detail::map<publish_stage::drift<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = 1) {
+    detail::map<publish_stage::drift<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = D * K) {
-    detail::map<publish_stage::mix<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = D * K) {
+    detail::map<publish_stage::mix<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = K) {
-    detail::map<publish_stage::save_angles<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = K) {
+    detail::map<publish_stage::save_angles<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = K * K) {
-    detail::map<publish_stage::polar_gram<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = K * K) {
+    detail::map<publish_stage::polar_gram<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
   detail::polar_solve<C::k, false><<<1, 128, 0, stream>>>(m);
   if (auto e = cudaGetLastError(); e != cudaSuccess)
     return e;
-  if (constexpr size_t n = D * K) {
-    detail::map<publish_stage::commit<C>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = D * K) {
+    detail::map<publish_stage::commit<C>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
-  if (constexpr size_t n = 1) {
-    detail::map<publish_stage::metadata<C, Automatic>, n, true>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = 1) {
+    detail::map<publish_stage::metadata<C, Automatic>, true>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
@@ -1448,13 +1554,31 @@ namespace project_stage {
 template <class C> __device__ inline void begin(State<C> s, size_t i) {
   detail::Mem m(s);
 
-  m.h->error = (!m.h->version) ? 3 : 0;
+  m.h->error = !detail::bound(s) ? 2 : (!m.h->version ? 3 : 0);
 }
 
+template <class C>
+__device__ inline void validate(State<C> s, size_t i, const float *x) {
+  if (detail::bound(s) && s.control()->version && !isfinite(x[i]))
+    atomicExch(&detail::Mem(s).h->error, 1);
+}
+template <class C>
+static __global__ void empty(State<C> s, double *ratio, double *eigenvalues) {
+  if (!detail::bound(s))
+    return;
+  if (!threadIdx.x) {
+    *ratio = 0.;
+    detail::Mem(s).h->last_total_energy = detail::Mem(s).h->last_proj_energy =
+        0.;
+  }
+  if (eigenvalues)
+    for (int i = threadIdx.x; i < C::k; i += blockDim.x)
+      eigenvalues[i] = 0.;
+}
 /** @brief Project stage: mean. Call once per logical element (see project for
  * extent and order). */
 template <class C> __device__ inline void mean(State<C> s, size_t i) {
-  constexpr int b = C::project_rows;
+  const int b = s.rows;
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -1468,7 +1592,7 @@ template <class C> __device__ inline void mean(State<C> s, size_t i) {
 /** @brief Project stage: covariance. Call once per logical element (see project
  * for extent and order). */
 template <class C> __device__ inline void covariance(State<C> s, size_t i) {
-  constexpr int b = C::project_rows;
+  const int b = s.rows;
   detail::Mem m(s);
   const size_t K = s.k;
   if (m.h->error)
@@ -1489,33 +1613,44 @@ template <class C> __device__ inline void covariance(State<C> s, size_t i) {
  */
 template <class C>
 inline cudaError_t
-project(State<C> s, const float *x, float *coords, float *norms, double *ratio,
-        float *residual = nullptr, double *eigenvalues = nullptr,
+project(State<C> s, const float *x, int rows, float *coords, float *norms,
+        double *ratio, float *residual = nullptr, double *eigenvalues = nullptr,
         cudaStream_t stream = nullptr) {
-  if (!detail::valid(s) || !ratio || !x || !coords || !norms)
+  if (!detail::valid(s) || rows < 0 || rows > C::max_project_rows || !ratio ||
+      (rows && (!x || !coords || !norms)))
     return cudaErrorInvalidValue;
+  s.rows = rows;
   detail::Mem m(s);
   constexpr size_t K = C::k;
-  if (constexpr size_t n = 1) {
-    detail::map<project_stage::begin<C>, n>
-        <<<detail::grid(n), 128, 0, stream>>>(s);
+  if (const size_t n = 1) {
+    detail::map<project_stage::begin<C>>
+        <<<detail::grid(n), 128, 0, stream>>>(s, n);
     if (auto e = cudaGetLastError(); e != cudaSuccess)
       return e;
   }
+  if (!rows) {
+    project_stage::empty<<<1, 128, 0, stream>>>(s, ratio, eigenvalues);
+    return cudaGetLastError();
+  }
+  const size_t elements = size_t(rows) * s.d;
+  detail::map<project_stage::validate<C>>
+      <<<detail::grid(elements), 128, 0, stream>>>(s, elements, x);
+  if (auto e = cudaGetLastError(); e != cudaSuccess)
+    return e;
   if (auto e = project_stage::launch_projection(s, x, coords, norms, residual,
                                                 ratio, stream);
       e != cudaSuccess)
     return e;
   if (eigenvalues) {
-    if (constexpr size_t n = K) {
-      detail::map<project_stage::mean<C>, n>
-          <<<detail::grid(n), 128, 0, stream>>>(s);
+    if (const size_t n = K) {
+      detail::map<project_stage::mean<C>>
+          <<<detail::grid(n), 128, 0, stream>>>(s, n);
       if (auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     }
-    if (constexpr size_t n = K * K) {
-      detail::map<project_stage::covariance<C>, n>
-          <<<detail::grid(n), 128, 0, stream>>>(s);
+    if (const size_t n = K * K) {
+      detail::map<project_stage::covariance<C>>
+          <<<detail::grid(n), 128, 0, stream>>>(s, n);
       if (auto e = cudaGetLastError(); e != cudaSuccess)
         return e;
     }
