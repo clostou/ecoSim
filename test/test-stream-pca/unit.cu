@@ -609,23 +609,40 @@ static void odd_fallback_eigensystem() {
   }
   CUDA(cudaFree(s.workspace));
 }
+static void reject_output_overflow() {
+  State<Config<1,1,2,1,2>> s{};s.bytes=workspace_bytes(s);CUDA(cudaMallocManaged(&s.workspace,s.bytes));
+  float *x;double *q;CUDA(cudaMallocManaged(&x,4*sizeof(float)));CUDA(cudaMallocManaged(&q,sizeof(double)));
+  x[0]=x[1]=-FLT_MAX;x[2]=x[3]=123.f;*q=123.;CUDA(initialize(s));CUDA(warm_start(s,x,2));CUDA(cudaDeviceSynchronize());REQUIRE(s.status()==0);
+  x[0]=FLT_MAX;CUDA(project(s,x,1,x+2,x+3,q));CUDA(cudaDeviceSynchronize());REQUIRE(s.status()==1 && x[2]==123.f && x[3]==123.f && *q==123.);
+  CUDA(cudaFree(x));CUDA(cudaFree(q));CUDA(cudaFree(s.workspace));
+}
+#include "counters_cases.cuh"
+#include "polar_cases.cuh"
+#include "crossing_cases.cuh"
+#include "snapshot_cases.cuh"
+#include "fast_dot_cases.cuh"
 int main() {
-  odd_fallback_eigensystem();
-  cancellation_projection();
-  moving_rank_one_oracle();
-  failed_auto_publish();
-  near_plane_residual();
-  scheduled_trajectory();
-  long_rank_one_burn();
+  reject_output_overflow(); counters_cases();
+  std::fprintf(stderr,"test: polar_cases\n"); polar_cases();
+  std::fprintf(stderr,"test: crossing_equivalence_case\n"); crossing_equivalence_case();
+  std::fprintf(stderr,"test: snapshot_cases\n"); snapshot_cases();
+  std::fprintf(stderr,"test: fast_dot_cases\n"); fast_dot_cases();
+  std::fprintf(stderr,"test: odd_fallback_eigensystem\n"); odd_fallback_eigensystem();
+  std::fprintf(stderr,"test: cancellation_projection\n"); cancellation_projection();
+  std::fprintf(stderr,"test: moving_rank_one_oracle\n"); moving_rank_one_oracle();
+  std::fprintf(stderr,"test: failed_auto_publish\n"); failed_auto_publish();
+  std::fprintf(stderr,"test: near_plane_residual\n"); near_plane_residual();
+  std::fprintf(stderr,"test: scheduled_trajectory\n"); scheduled_trajectory();
+  std::fprintf(stderr,"test: long_rank_one_burn\n"); long_rank_one_burn();
   double slope = outlier_step(1);
   REQUIRE(std::fabs(slope - outlier_step(10)) < 1e-7 && slope > 0);
-  rotated_subspace_33();
-  polar_accuracy_or_rollback();
-  small_resolved_axis();
-  crossing_burn_in();
-  deficient_full_rank<1>();
-  deficient_full_rank<2>();
-  deficient_full_rank<32>();
-  deficient_full_rank<33>();
+  std::fprintf(stderr,"test: rotated_subspace_33\n"); rotated_subspace_33();
+  std::fprintf(stderr,"test: polar_accuracy_or_rollback\n"); polar_accuracy_or_rollback();
+  std::fprintf(stderr,"test: small_resolved_axis\n"); small_resolved_axis();
+  std::fprintf(stderr,"test: crossing_burn_in\n"); crossing_burn_in();
+  std::fprintf(stderr,"test: deficient_full_rank<1>\n"); deficient_full_rank<1>();
+  std::fprintf(stderr,"test: deficient_full_rank<2>\n"); deficient_full_rank<2>();
+  std::fprintf(stderr,"test: deficient_full_rank<32>\n"); deficient_full_rank<32>();
+  std::fprintf(stderr,"test: deficient_full_rank<33>\n"); deficient_full_rank<33>();
   std::puts("stream-pca tests passed");
 }

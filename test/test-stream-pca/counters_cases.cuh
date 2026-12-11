@@ -1,0 +1,63 @@
+// Live control edges: no arithmetic wraps even if a restored counter is exhausted.
+static void counters_cases() {
+  State<Config<2, 1, 2, 2, 2>> s{};
+  s.bytes = workspace_bytes(s);
+  CUDA(cudaMallocManaged(&s.workspace, s.bytes));
+  float *x;
+  CUDA(cudaMallocManaged(&x, 4 * sizeof(float)));
+  x[0] = -1; x[1] = 0; x[2] = 1; x[3] = 0;
+  CUDA(initialize(s));
+  CUDA(warm_start(s, x, 2));
+  CUDA(cudaDeviceSynchronize());
+  detail::Mem m(s);
+  const auto max = std::numeric_limits<unsigned long long>::max();
+  m.h->seen = max - 1;
+  CUDA(train(s, x, 2));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.status() == 2 && s.samples() == max - 1 && s.updates() == 0);
+  CUDA(train(s, x, 1));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(!s.status() && s.samples() == max && s.updates() == 1);
+  // Isolate the update-count guard independently of the sample-count guard.
+  m.h->seen = 3; m.h->updates = max;
+  CUDA(train(s, x, 1));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.status() == 2 && s.samples() == 3 && s.updates() == max);
+  m.h->updates = 1; m.h->version = max - 1;
+  CUDA(publish(s));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(!s.status() && s.version() == max);
+  x[3] = 1; s.publish_every = 1;
+  const float saved0 = m.display[0], saved1 = m.display[1];
+  const double mean0 = m.dm[0], mean1 = m.dm[1];
+  CUDA(train(s, x + 2, 1));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.status() == 5 && s.updates() == 2 && s.samples() == 4 && s.version() == max);
+  REQUIRE(m.display[0] == saved0 && m.display[1] == saved1 && m.dm[0] == mean0 && m.dm[1] == mean1);
+  CUDA(publish(s));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.status() == 2 && s.version() == max && m.display[0] == saved0 && m.display[1] == saved1);
+  // Opposite-sign endpoints can have a nonrepresentable difference but a finite midpoint.
+  m.h->version = 1; s.alpha = .5;
+  m.dm[0] = DBL_MAX; m.lm[0] = -DBL_MAX;
+  CUDA(publish(s));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(!s.status() && s.version() == 2 && m.dm[0] == 0.);
+  auto stale = s;
+  s.d = 1;
+  CUDA(initialize(s));
+  CUDA(cudaDeviceSynchronize());
+  m.h->warnings = WARN_FAST_EXTREME_SMALL;
+  CUDA(clear_warnings(stale));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.warnings() == WARN_FAST_EXTREME_SMALL);
+  CUDA(clear_warnings(s));
+  CUDA(cudaDeviceSynchronize());
+  REQUIRE(s.warnings() == WARN_NONE);
+  s.d = 3;
+  REQUIRE(workspace_bytes(s) == 0);
+  s.d = 1; s.burn = 1;
+  REQUIRE(workspace_bytes(s) == 0);
+  CUDA(cudaFree(x));
+  CUDA(cudaFree(s.workspace));
+}

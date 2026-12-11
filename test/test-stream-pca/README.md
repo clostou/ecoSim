@@ -1,44 +1,37 @@
-# 固定形状在线 PCA：调用和复现实验
+# 在线 PCA：容量、调用与复现
 
-生产实现是 [stream-pca.cuh](../../agent/include/common/stream-pca.cuh)，CUDA C++17。`State<Policy>` 不拥有设备内存；实例配置在编译期确定，指针和 stream 在调用时传递。下面只展示调用顺序，实际程序应检查每个 CUDA 返回值和异步设备状态。
+[生产头文件](../../agent/include/common/stream-pca.cuh)只依赖 CUDA C++17。模板规定容量，实际输入按行连续，以 `s.d` 为行跨度，不需要填充到 `max_d`。
 
 ```cuda
-struct Policy : stream_pca::Config<5000, 32, 128, 10000, 512, 16> {
-    static constexpr double step = 0.02;  // c
-    static constexpr double cap = 0.1;    // c_max
-};
-stream_pca::State<Policy> s;
+using Capacity = stream_pca::Config<5000, 32, 256, 10000, 512>;
+stream_pca::State<Capacity> s;
+s.d = 2688; s.burn = 512; s.publish_every = 16;
 s.bytes = stream_pca::workspace_bytes(s);
 cudaMalloc(&s.workspace, s.bytes);
 stream_pca::initialize(s, stream);
-stream_pca::warm_start(s, first512, stream); // 或由 train 跨批收集，不要二者重复提交
-stream_pca::train(s, next128, stream);
-stream_pca::project(s, live10000, coords, norms, ratio, nullptr, nullptr, stream);
-// 状态/输出等到相应事件完成再读；最后一个使用者结束后释放 workspace。
+stream_pca::warm_start(s, first512, 512, stream); // 或由 train 逐批收集，不能重复提交
+stream_pca::train(s, batch, train_rows, stream);
+stream_pca::project(s, live, live_rows, coords, norms, ratio, nullptr, nullptr, stream);
 ```
 
-模板实参依次是输入维数、子空间维数、每次训练行数、每次投影行数、热启动行数、自动发布周期。周期 0 禁用自动发布；手动 `publish` 不重置成功训练计数。一次自动发布失败不等同于训练失败，切勿把已提交的训练批重放。
+示例省略错误处理。检查 CUDA 返回值和设备数值状态；初始化绑定 `d`、`burn`，调 `alpha`、步长或发布频率不需重新实例化。`train(...,0)` 不消耗样本。零行投影允许空逐行指针，但需提供 ratio。每次调用保持借用缓冲区有效并以 stream/event 序列化同一 workspace。`status=5` 表示训练已提交而自动发布失败，应重试发布，不要重放训练。显示版本不变时，分块解释比可由每批 `last_proj_energy`、`last_total_energy` 分别求和后相除；不要平均各批 ratio。
 
-## 在其他 NVIDIA GPU 上构建
+默认 `STREAM_PCA_FAST_PATH=1`；设为 `0` 编译精确对照。同一程序内采用一致的宏设置以免违反 C++ 单一定义规则。`pull_diagnostics(s,&out,clear,stream)` 是显式同步点，不要在每个 kernel 后调用。`snapshot_max_bytes` 查询快照上界，`save_state` 和 `load_state` 在指定 stream 同步，面向主机字节缓冲区；稳态保存两套基、均值、角度和更新状态，收集阶段保存已提交的样本前缀。主机验证失败时原实例不变；FNV 校验用于发现损坏，并不验证来源。
 
-`K` 是算法的矩阵阶数，不是 GPU 的计算能力。小阶数允许闭式计算或将求解矩阵驻留在线程块共享内存；不局限于测试的 2、16、32。运行大型热启动时，程序按当前设备的协作启动能力和实际占用率选择路径；不假设固定 SM 数量。不同设备的 FP64 吞吐和带宽不同，本机的加速比不自动适用。
+[本轮实测：OldC / Exact / Fast](../../doc/benchmarks/stream-pca/handoff/report.md) · [交接审阅与适用边界](../../doc/benchmarks/stream-pca/handoff-review.md)
 
-独立测试工程接受 `CMAKE_CUDA_ARCHITECTURES`。举例：`-DCMAKE_CUDA_ARCHITECTURES="75;86;89"` 为支持这些目标的工具链构建多个架构版本；部署时应按目标卡及 CUDA Toolkit 实际支持列表选择。编译一个目标不等于已经在该架构上验证运行。
-
-## 重现数值回归、实验与曲线
-
-从仓库根目录执行（Windows PowerShell）：
+## 复现本轮三版本实验
 
 ```powershell
 cmake -S test/test-stream-pca -B build/pca-perf -A x64 -DCMAKE_CUDA_ARCHITECTURES=75 -DPCA_BENCH_REFERENCES=ON
-cmake --build build/pca-perf --config Release --target testStreamPca benchStreamPcaA benchStreamPcaB benchStreamPca
+cmake --build build/pca-perf --config Release --target testStreamPca testStreamPcaExact benchStreamPca benchStreamPcaExact benchStreamPcaOldC
 ctest --test-dir build/pca-perf -C Release --output-on-failure
-$bin = 'build/pca-perf/Release'
-$out = 'build/pca-perf/data'
-python test/test-stream-pca/run_bench.py primary A B C --bin-dir $bin --out $out
-python test/test-stream-pca/run_bench.py scan A C --bin-dir $bin --out $out
-python test/test-stream-pca/run_bench.py audit A B C --bin-dir $bin
-python test/test-stream-pca/plot_performance.py $out build/pca-perf/report
+$bin='build/pca-perf/Release'; $raw='build/pca-perf/data'
+python test/test-stream-pca/compare.py matrix --bin-dir $bin --out $raw
+python test/test-stream-pca/summarize_compare.py $raw build/pca-perf/report
+python test/test-stream-pca/compare.py profile --bin-dir $bin --out $raw --nsys '<path-to-nsys>'
 ```
 
-A 和 B 从固定 Git 提交提取，不是重新包装当前实现。只构建 C 或单测无需开启 `PCA_BENCH_REFERENCES`，也不需要 Git 历史。若安装 Nsight Systems，可以额外运行 `run_bench.py profile A B C --bin-dir ... --nsys ...`；归因用的 profiler 不参与最终时间统计。不要在同一 GPU 上同时跑测试、profiler 和正式基准。
+Debug 用同样的配置名构建并运行 CTest。`OldC` 的头文件从 Git 提交 `6099a032` 获取，不是当前代码关闭快路径；不构建历史对照时不需要 Git。每个形状内相邻运行三种变体；热启动预热后测 5 次，稳态 10 次预热、5 组 × 20 次，profiler 与正式计时分离。旧 A/B/C 实验保留在 [2026-12-09 报告](../../doc/benchmarks/stream-pca/report.md)。
+
+`K` 的分档与显卡型号无关。部署可按 Toolkit 支持列表指定如 `-DCMAKE_CUDA_ARCHITECTURES="75;86;89"`。大阶热启动根据当前设备的协作启动支持及占用率选择路径，运行时间仍须在目标卡实测。

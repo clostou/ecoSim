@@ -22,7 +22,7 @@ def main():
     if args.mode == "profile" and not nsys:
         p.error("cannot find nsys; supply --nsys")
     for v in args.variants:
-        suffix = v if v != "C" else ""
+        suffix = v if v != "C" else "LegacyC"
         exe = args.bin_dir.resolve() / ("benchStreamPca" + suffix + (".exe" if sys.platform == "win32" else ""))
         if args.mode == "audit":
             subprocess.run([exe, "audit"], check=True)
