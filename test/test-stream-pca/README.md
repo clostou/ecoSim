@@ -23,14 +23,16 @@ stream_pca::project(s, live, live_rows, coords, norms, ratio, nullptr, nullptr, 
 ## 复现本轮三版本实验
 
 ```powershell
-cmake -S test/test-stream-pca -B build/pca-perf -A x64 -DCMAKE_CUDA_ARCHITECTURES=75 -DPCA_BENCH_REFERENCES=ON
-cmake --build build/pca-perf --config Release --target testStreamPca testStreamPcaExact benchStreamPca benchStreamPcaExact benchStreamPcaOldC
-ctest --test-dir build/pca-perf -C Release --output-on-failure
-$bin='build/pca-perf/Release'; $raw='build/pca-perf/data'
+cmake -S . -B build -A x64 -DPCA_BENCH_REFERENCES=ON
+cmake --build build --config Release --target testStreamPca testStreamPcaExact benchStreamPca benchStreamPcaExact benchStreamPcaOldC
+ctest --test-dir build -R '^stream-pca' -C Release --output-on-failure
+$bin='build/test/test-stream-pca/Release'; $raw='build/test/test-stream-pca/data'
 python test/test-stream-pca/compare.py matrix --bin-dir $bin --out $raw
-python test/test-stream-pca/summarize_compare.py $raw build/pca-perf/report
+python test/test-stream-pca/summarize_compare.py $raw build/test/test-stream-pca/report
 python test/test-stream-pca/compare.py profile --bin-dir $bin --out $raw --nsys '<path-to-nsys>'
 ```
+
+只构建 PCA 而不配置整个工程时，用独立缓存目录 `cmake -S test/test-stream-pca -B build/test/stream-pca-standalone -A x64 -DPCA_BENCH_REFERENCES=ON`；后续构建、CTest、可执行文件和数据路径均使用这个独立目录，不与顶层构建生成的子目录共用缓存。
 
 Debug 用同样的配置名构建并运行 CTest。`OldC` 的头文件从 Git 提交 `6099a032` 获取，不是当前代码关闭快路径；不构建历史对照时不需要 Git。每个形状内相邻运行三种变体；热启动预热后测 5 次，稳态 10 次预热、5 组 × 20 次，profiler 与正式计时分离。旧 A/B/C 实验保留在 [2026-12-09 报告](../../doc/benchmarks/stream-pca/report.md)。
 

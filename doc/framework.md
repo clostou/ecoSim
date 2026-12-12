@@ -712,7 +712,7 @@ $$
              └────┬─────┘          └──────────┘
                   │
                   ▼
-             Action (μ, σ²)
+             μ = tanh(z) → 高斯采样 → 逐分量截断至 [-1, 1]
 ```
 
 ### 3.5.2 Actor 网络
@@ -730,7 +730,7 @@ class Actor {
                                 // hidden=hidden_dim
 
     // 输出层
-    Linear m_output_linear;     // (hidden_dim → action_dim), Sigmoid
+    Linear m_output_linear;     // (hidden_dim → action_dim), Tanh
 
     float m_action_variance;    // 固定方差 σ²
 };
@@ -741,8 +741,8 @@ class Actor {
 2. $o' = \text{GQA}(h_{t-1}, \text{observe})$
 3. $x = \text{concat}(h_{t-1}, s', o')$
 4. $h_t = \text{LSTM}(x, h_{t-1}, c_{t-1})$
-5. $\mu = \sigma(W_{out} \cdot h_t + b_{out})$
-6. $a \sim \mathcal{N}(\mu, \sigma^2 I)$
+5. $\mu = \tanh(W_{out} \cdot h_t + b_{out})$
+6. $a_{\rm raw} \sim \mathcal{N}(\mu, \sigma^2 I)$；环境执行逐分量截断后的 $a = \operatorname{clip}(a_{\rm raw}, -1, 1)$。策略梯度使用原始样本的高斯分数 $(a_{\rm raw}-\mu)/\sigma^2$。
 
 ### 3.5.3 Critic 网络
 

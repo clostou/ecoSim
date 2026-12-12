@@ -1,0 +1,20 @@
+# 项目默认 LR
+* text=auto eol=lf
+
+# 归档数据 / 工具产物：跳过行尾转换
+doc/benchmarks/attnlstm/raw/** -text
+doc/benchmarks/stream-pca/raw/** -text
+
+# 二进制格式
+*.bin   binary
+*.exe   binary
+*.dll   binary
+*.lib   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.zip   binary
+*.7z    binary
+*.pdf   binary

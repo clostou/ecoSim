@@ -5,8 +5,6 @@ from torch import nn
 import torch.nn.functional as F
 from torch.distributions import Normal
 
-from torchinfo import summary
-
 from agent_config import AgentConfig
 
 
@@ -107,10 +105,10 @@ class Actor(nn.Module):
 
     def forward(self, observe: torch.Tensor, state: torch.Tensor):
         h = self.base_net(observe, state)
-        y = F.sigmoid(self.linear_out(h))
-        dist = Normal(y, self.action_variance)
-        action = dist.sample()
-        return action, dist.log_prob(action)
+        mu = torch.tanh(self.linear_out(h))
+        dist = Normal(mu, self.action_variance)
+        raw = dist.sample()
+        return raw.clamp(-1, 1), dist.log_prob(raw)
 
 
 class Critic(nn.Module):
@@ -153,6 +151,8 @@ class Critic(nn.Module):
 
 
 if __name__ == '__main__':
+    from torchinfo import summary
+
     config = AgentConfig(
         attn_q=4,
         attn_k=1,  # scaled_dot_product_attention不支持k≠1（不支持多头注意力）

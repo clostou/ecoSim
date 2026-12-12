@@ -1,3 +1,0 @@
-# Preserve byte-for-byte archived stdout, CSV, scripts and profiler captures.
-attnlstm/raw/** -text
-stream-pca/raw/** -text

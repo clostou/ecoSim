@@ -3,8 +3,6 @@
 #include <cutlass/numeric_types.h>
 #include <cutlass/core_io.h>
 
-#include "cutlass/util/tensor_view_io.h"
-
 int main() {
 
   cutlass::half_t x = 2.25_hf;

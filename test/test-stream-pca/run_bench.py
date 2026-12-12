@@ -11,8 +11,8 @@ def main():
     p.add_argument("mode", choices=("primary", "scan", "profile", "audit"))
     p.add_argument("variants", nargs="+", choices=("A", "B", "C"))
     p.add_argument("--bin-dir", required=True, type=Path,
-                   help="Release executable directory, e.g. build/pca_opt/bench/Release")
-    p.add_argument("--out", type=Path, default=Path("build/pca_opt/results"))
+                   help="Release executable directory, e.g. build/test/test-stream-pca/Release")
+    p.add_argument("--out", type=Path, default=Path("build/test/test-stream-pca/legacy-results"))
     p.add_argument("--nsys", help="path to Nsight Systems CLI (default: PATH)")
     args = p.parse_args()
     if args.mode == "scan" and "B" in args.variants:

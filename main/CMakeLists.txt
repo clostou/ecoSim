@@ -23,7 +23,7 @@ add_executable(${PROJECT_NAME}
     src/main.cpp
     src/event.cpp)
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
-target_link_libraries(${PROJECT_NAME} PRIVATE SFML::Graphics)
+target_link_libraries(${PROJECT_NAME} PRIVATE SFML::Graphics ecoSim::attnlstm)
 
 add_custom_command(
     TARGET ${PROJECT_NAME}
