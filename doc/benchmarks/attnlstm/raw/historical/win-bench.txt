@@ -1,0 +1,36 @@
+GPU: NVIDIA GeForce RTX 2060
+SMs: 30, Max blocks/SM: 16, Max warps/SM: 32
+Smem/block: 48 KB; actor/critic fwd: 18.2/6.0 KB; bwd: 22.5/5.2 KB (N=1), 23.6/6.4 KB (N=10)
+Params: 3426 actor + 833 critic = 4259 weights; actor/critic cache: 3.5/0.8 KB per step/network
+Occupancy (actor fwd smem): 18.2 KB → max 90 blocks across 30 SMs (hw limit: 480)
+  Per SM: 18.2 KB smem/block → 3 blocks/SM (max 16 blocks/SM, max 32 warps/SM)
+
+Resident chunk: 512 slots (16384 networks) per buffer
+Warmup: 20, Timed: 100
+Each cycle: 10 forward (state advancing) + 1 backward (BPTT, 10 steps)
+
+========================================================
+Network Benchmark & A2C Workload Simulation:
+
+Win: resident-stream time for 10 rolled forwards + depth-10 backward, excluding prepare.
+Workload: same cycle including window advance, bootstrap and GAE. Latencies are per network.
+      Nets         Fwd Latency         Bwd Latency         Win Latency    Workload Latency        Throughput         Bandwidth
+                           μs                 μs                 μs                 μs           cycle/s              MB/s
+    ------       -------------       -------------       -------------  ------------------      ------------       -----------
+         1               56.81               88.50              515.69             1081.09             925.0               5.1
+         2               41.08               34.40              343.50              399.15            1252.7              13.9
+         4               14.76               30.35              236.63              269.01             929.3              20.7
+         8               12.48               25.29              219.38              251.38             497.3              22.1
+        16               10.42               23.29              220.77              247.08             253.0              22.5
+        32               12.05               24.09              227.54              232.44             134.4              23.9
+        64                4.91               14.08              115.77              121.71             128.4              45.7
+       128                2.75                9.00               62.42               66.81             116.9              83.2
+       256                1.49                4.47               32.82               35.27             110.8             157.6
+       512                0.87                2.46               16.34               18.24             107.1             304.9
+      1024                0.43                1.33                9.14                9.79              99.7             567.9
+      2048                0.30                1.24                6.76                7.01              69.7             793.4
+      4096                0.25                1.02                5.52                5.62              43.4             988.6
+      8192                0.22                0.87                4.87                4.98              24.5            1116.7
+     16384                0.21                0.78                4.60                4.70              13.0            1182.9
+
+Done.

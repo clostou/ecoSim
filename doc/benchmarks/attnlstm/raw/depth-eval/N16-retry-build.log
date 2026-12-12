@@ -1,0 +1,16 @@
+用于 .NET Framework 的 Microsoft (R) 生成引擎版本 16.7.0+b89cb5fde
+版权所有(C) Microsoft Corporation。保留所有权利。
+
+  Compiling CUDA source file ..\..\..\test\test-attnlstm\src\attnlstm_bench.cu...
+  
+  E:\worksapce\ecoSim\build\test\test-attnlstm>"E:\Applications\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin\nvcc.exe"  --use-local-env -ccbin "E:\Applications\Microsoft Visual Studio\2019\Professional\VC\Tools\MSVC\14.27.29110\bin\HostX86\x64" -x cu   -IE:\worksapce\ecoSim\agent\include -I"E:\Applications\NVIDIA GPU Computing Toolkit\CUDA\v13.1\include"     --keep-dir x64\Release  -maxrregcount=0    --machine 64 --compile -cudart static -std=c++17 --generate-code=arch=compute_75,code=[compute_75,sm_75] --generate-code=arch=compute_80,code=[compute_80,sm_80] --generate-code=arch=compute_86,code=[compute_86,sm_86] -Xcompiler="/EHsc -Ob2 /utf-8"   -D_WINDOWS -DNDEBUG -D"CMAKE_INTDIR=\"Release\"" -D_MBCS -D"CMAKE_INTDIR=\"Release\"" -Xcompiler "/EHsc /W1 /nologo /O2 /FS   /MD /GR" -Xcompiler "/FdtestAttnLstmBench.dir\Release\vc142.pdb" -o testAttnLstmBench.dir\Release\attnlstm_bench.obj "E:\worksapce\ecoSim\test\test-attnlstm\src\attnlstm_bench.cu" 
+  MSVC/cl.exe with traditional preprocessor is used. This may lead to unexpected compilation errors. Please switch to the standard conforming preprocessor by passing `/Zc:preprocessor` to cl.exe. You can define CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING to suppress this warning.
+  MSVC/cl.exe with traditional preprocessor is used. This may lead to unexpected compilation errors. Please switch to the standard conforming preprocessor by passing `/Zc:preprocessor` to cl.exe. You can define CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING to suppress this warning.
+  MSVC/cl.exe with traditional preprocessor is used. This may lead to unexpected compilation errors. Please switch to the standard conforming preprocessor by passing `/Zc:preprocessor` to cl.exe. You can define CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING to suppress this warning.
+  attnlstm_bench.cu
+  tmpxft_000042cc_00000000-7_attnlstm_bench.compute_86.cudafe1.cpp
+E:\worksapce\ecoSim\test\test-attnlstm\src\attnlstm_bench.cu(226): warning C4819: 该文件包含不能在当前代码页(0)中表示的字符。请将该文件保存为 Unicode 格式以防止数据丢失 [E:\worksapce\ecoSim\build\test\test-attnlstm\testAttnLstmBench.vcxproj]
+E:\worksapce\ecoSim\test\test-attnlstm\src\attnlstm_bench.cu(231): warning C4819: 该文件包含不能在当前代码页(0)中表示的字符。请将该文件保存为 Unicode 格式以防止数据丢失 [E:\worksapce\ecoSim\build\test\test-attnlstm\testAttnLstmBench.vcxproj]
+    正在创建库 E:/worksapce/ecoSim/build/test/test-attnlstm/Release/testAttnLstmBench.lib 和对象 E:/worksapce/ecoSim/build/test/test-attnlstm/Release/testAttnLstmBench.exp
+LINK : warning LNK4098: 默认库“LIBCMT”与其他库的使用冲突；请使用 /NODEFAULTLIB:library [E:\worksapce\ecoSim\build\test\test-attnlstm\testAttnLstmBench.vcxproj]
+  testAttnLstmBench.vcxproj -> E:\worksapce\ecoSim\build\test\test-attnlstm\Release\testAttnLstmBench.exe

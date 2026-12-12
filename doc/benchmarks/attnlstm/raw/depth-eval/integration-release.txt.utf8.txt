@@ -1,0 +1,11 @@
+用于 .NET Framework 的 Microsoft (R) 生成引擎版本 16.7.0+b89cb5fde
+版权所有(C) Microsoft Corporation。保留所有权利。
+
+  testAttnIntegration.vcxproj -> E:\worksapce\ecoSim\build\test\test-attnlstm\Release\testAttnIntegration.exe
+  E:/worksapce/ecoSim/build/test/test-attnlstm/Release/golden_attnlstm_1.bin: v3, 1 step(s), 35008 bytes
+  E:/worksapce/ecoSim/build/test/test-attnlstm/Release/golden_attnlstm_3.bin: v3, 3 step(s), 36464 bytes
+  E:/worksapce/ecoSim/build/test/test-attnlstm/Release/golden_attnlstm_10.bin: v3, 10 step(s), 41560 bytes
+  AttnLSTM host tests passed
+  v3 1 step(s), ACTOR_LAG=2: forward 35/35, gradients 4259/4259 passed; max abs (forward / mean gradient) 8.94e-08 / 2.98e-08
+  v3 3 step(s), ACTOR_LAG=2: forward 105/105, gradients 4259/4259 passed; max abs (forward / mean gradient) 8.94e-08 / 4.47e-08
+  v3 10 step(s), ACTOR_LAG=1: forward 350/350, gradients 4259/4259 passed; max abs (forward / mean gradient) 8.94e-08 / 3.35e-08
